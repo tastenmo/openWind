@@ -1,5 +1,6 @@
 from dataclasses import replace
 import json
+from unittest.mock import Mock
 
 import numpy as np
 import pytest
@@ -8,6 +9,7 @@ from tin_whistle_openwind.genetic_optimizer import (
     GeneticAlgorithmConfig,
     GeneticGeometryOptimizer,
     GeometryDNA,
+    _CandidateScore,
     _GeometryGenomeCodec,
     normalized_pitch_costs,
     normalized_q_rewards,
@@ -546,6 +548,240 @@ def test_independent_hole_dna_round_trip(endhole):
     assert decoded.endhole_radius_m == endhole
 
 
+@pytest.mark.parametrize("relative", [False, True])
+def test_specialist_costs_use_normalized_pitch_and_absolute_roots(relative):
+    errors = {
+        "Degree_1": 4.0, "Degree_2": 5.0, "Degree_7": 6.0,
+        "Fork_Minor7": 7.0, "Octave_Degree_1": 8.0,
+        "Octave_Degree_2": 9.0, "Octave_Degree_7": 10.0,
+    }
+    scoring_errors = {note: value / 2 for note, value in errors.items()}
+    score = _CandidateScore(
+        np.zeros(32), errors, -100.0, -100.0, 0.0,
+        relative_errors=scoring_errors if relative else {},
+        q_reward=1000.0,
+    )
+
+    blocks = GeneticGeometryOptimizer._breeding_costs([score])
+
+    inputs = scoring_errors if relative else errors
+    assert blocks[0] == pytest.approx([sum(normalized_pitch_costs({
+        note: errors[note] if note == "Octave_Degree_1" else inputs[note] for note in
+        ("Degree_7", "Octave_Degree_7", "Octave_Degree_1")
+    }).values())])
+    assert blocks[5] == pytest.approx([0.6 * inputs["Degree_2"] ** 2
+                                      + 0.4 * inputs["Octave_Degree_2"] ** 2])
+    assert blocks[6] == pytest.approx([0.6 * 4.0 ** 2 + 0.4 * 8.0 ** 2])
+    assert all(block is None for block in blocks[1:5])
+
+
+def test_specialist_costs_renormalize_partial_registers():
+    score = _CandidateScore(
+        np.zeros(20), {"Degree_2": 3.0}, 9.0, 9.0, 0.0,
+    )
+    blocks = GeneticGeometryOptimizer._breeding_costs([score])
+    assert blocks[5] == pytest.approx([9.0])
+    assert all(block is None for block in blocks[:5] + blocks[6:])
+
+
+def test_specialist_costs_reject_nonfinite_errors():
+    score = _CandidateScore(
+        np.zeros(20), {"Degree_2": float("nan")}, 0.0, 0.0, 0.0,
+    )
+    with pytest.raises(ValueError, match="consistent finite pitch scores"):
+        GeneticGeometryOptimizer._breeding_costs([score])
+
+
+@pytest.mark.parametrize("independent", [False, True])
+@pytest.mark.parametrize("endhole", [False, True])
+def test_specialist_child_selects_scored_blocks_without_global_fallback(monkeypatch, independent, endhole):
+    bore, layout = seed_geometry()
+    optimizer = GeneticGeometryOptimizer(
+        SUPPORTED_KEYS["Soprano_D"], IRISH_FOLK_HYBRID, bore, layout,
+        config=GeneticAlgorithmConfig(
+            independent_hole_geometry=independent, optimize_endhole=endhole,
+            crossover_rate=1.0, mutation_rate=0.0, winner_directory=None,
+        ),
+    )
+    seed = optimizer.codec.from_geometry()
+    population = np.asarray([seed + index for index in range(4)])
+    scores = [
+        _CandidateScore(vector, {"Degree_1": 0.0}, float(index), float(index), 0.0)
+        for index, vector in enumerate(population)
+    ]
+    monkeypatch.setattr(optimizer, "_tournament", lambda population, scores, rng: population[3])
+    monkeypatch.setattr(optimizer, "_child", lambda first, second, rng: first.copy())
+    rng = Mock(spec=np.random.Generator)
+    rng.random.return_value = 0.0
+    rng.integers.return_value = np.array([0, 1, 2])
+    # Block 2 must select parent 1 even though its score exceeds global cost.
+    costs = [
+        np.array([4.0, 1.0, 3.0, 0.0]),
+        np.array([4.0, 3.0, 2.0, 0.0]),
+        np.array([5.0, 3.0, 4.0, 0.0]),
+        None, None, None,
+        np.array([4.0, 1.0, 3.0, 0.0]),
+    ]
+
+    child = optimizer._specialist_child(
+        population, scores, costs, rng
+    )
+
+    offsets = [1, 7, 13] + ([19, 25] if independent else [])
+    for hole, parent in enumerate([1, 2, 1, 3, 3, 3]):
+        indices = [offset + hole for offset in offsets]
+        assert np.array_equal(child[indices], population[parent][indices])
+    assert child[0] == population[1][0]
+    if endhole:
+        assert child[-1] == population[1][-1]
+    if not independent:
+        assert child[19] == population[3][19]
+    assert rng.integers.call_count == 4
+
+
+def test_specialist_child_respects_disabled_crossover(monkeypatch):
+    bore, layout = seed_geometry()
+    optimizer = GeneticGeometryOptimizer(
+        SUPPORTED_KEYS["Soprano_D"], IRISH_FOLK_HYBRID, bore, layout,
+        config=GeneticAlgorithmConfig(
+            crossover_rate=0.0, mutation_rate=0.0, winner_directory=None,
+        ),
+    )
+    seed = optimizer.codec.from_geometry()
+    population = np.asarray([seed, seed.copy()])
+    scores = [_CandidateScore(seed, {"Degree_2": 0.0}, 0.0, 0.0, 0.0)] * 2
+    blocks = optimizer._breeding_costs(scores)
+    optimizer._repair_samples = []
+
+    child = optimizer._specialist_child(
+        population, scores, blocks, np.random.default_rng(42)
+    )
+
+    assert np.array_equal(child, seed)
+    assert np.array_equal(optimizer._repair_samples[-1][0], seed)
+
+
+def test_specialist_breeding_is_used_for_every_offspring(monkeypatch):
+    bore, layout = seed_geometry()
+    optimizer = GeneticGeometryOptimizer(
+        SUPPORTED_KEYS["Soprano_D"], IRISH_FOLK_HYBRID, bore, layout,
+        config=GeneticAlgorithmConfig(
+            population_size=4, generations=2, workers=1, winner_directory=None,
+            retune_closed_root=False, random_seed=42,
+        ),
+    )
+    monkeypatch.setattr(
+        optimizer, "_cent_errors",
+        lambda vector, notes: {note: 0.0 for note in notes},
+    )
+    breed = Mock(wraps=optimizer._specialist_child)
+    monkeypatch.setattr(optimizer, "_specialist_child", breed)
+
+    optimizer.optimize(["Degree_1", "Degree_2"])
+
+    assert breed.call_count == 4
+
+
+@pytest.mark.parametrize("independent", [False, True])
+@pytest.mark.parametrize("endhole", [False, True])
+def test_crossover_inherits_complete_hole_blocks(independent, endhole):
+    bore, layout = seed_geometry()
+    optimizer = GeneticGeometryOptimizer(
+        SUPPORTED_KEYS["Soprano_D"], IRISH_FOLK_HYBRID, bore, layout,
+        config=GeneticAlgorithmConfig(
+            independent_hole_geometry=independent, optimize_endhole=endhole,
+            crossover_rate=1.0, mutation_rate=0.0, winner_directory=None,
+        ),
+    )
+    first = optimizer.codec.from_geometry()
+    second = first.copy()
+    second[0] += 0.001
+    offsets = [1, 7, 13] + ([19, 25] if independent else [])
+    for offset in offsets:
+        second[offset:offset + 6] += 5.0 if offset == 25 else 0.0001
+    if not independent:
+        second[19] = 10.0
+    if endhole:
+        second[-1] -= 0.0002
+    original_first, original_second = first.copy(), second.copy()
+    optimizer._repair_samples = []
+    rng = np.random.default_rng(42)
+    inherited = set()
+
+    for _ in range(30):
+        child = optimizer._child(first, second, rng)
+        proposal = optimizer._repair_samples[-1][0]
+        assert child == pytest.approx(optimizer.codec.repair(proposal))
+        for hole in range(6):
+            indices = [offset + hole for offset in offsets]
+            block = proposal[indices]
+            if np.array_equal(block, first[indices]):
+                inherited.add(0)
+            else:
+                assert np.array_equal(block, second[indices])
+                inherited.add(1)
+        assert first[0] <= proposal[0] <= second[0]
+        if endhole:
+            assert second[-1] <= proposal[-1] <= first[-1]
+
+    assert inherited == {0, 1}
+    assert np.array_equal(first, original_first)
+    assert np.array_equal(second, original_second)
+
+
+@pytest.mark.parametrize("independent", [False, True])
+@pytest.mark.parametrize("angle", [0.0, 15.0, 30.0])
+def test_bevel_mutation_moves_one_five_degree_step(independent, angle):
+    bore, layout = seed_geometry()
+    optimizer = GeneticGeometryOptimizer(
+        SUPPORTED_KEYS["Soprano_D"], IRISH_FOLK_HYBRID, bore, layout,
+        config=GeneticAlgorithmConfig(
+            independent_hole_geometry=independent, crossover_rate=0.0,
+            mutation_rate=1.0, mutation_scale=0.06, winner_directory=None,
+        ),
+    )
+    seed = optimizer.codec.from_geometry()
+    bevel_slice = slice(25, 31) if independent else slice(19, 20)
+    seed[bevel_slice] = angle
+    optimizer._repair_samples = []
+    rng = np.random.default_rng(42)
+
+    for _ in range(20):
+        optimizer._child(seed, seed, rng)
+        proposal = optimizer._repair_samples[-1][0]
+        assert np.abs(proposal[bevel_slice] - angle) == pytest.approx(
+            np.full(6 if independent else 1, 5.0)
+        )
+        assert np.all((0 <= proposal[bevel_slice]) & (proposal[bevel_slice] <= 30))
+        assert np.any(proposal[:19] != seed[:19])
+
+
+@pytest.mark.parametrize("independent", [False, True])
+@pytest.mark.parametrize("settings", [
+    {"mutation_rate": 0.0},
+    {"mutation_scale": 0.0},
+    {"optimize_bevel": False},
+])
+def test_bevel_mutation_respects_disabled_settings(independent, settings):
+    bore, layout = seed_geometry()
+    optimizer = GeneticGeometryOptimizer(
+        SUPPORTED_KEYS["Soprano_D"], IRISH_FOLK_HYBRID, bore, layout,
+        config=GeneticAlgorithmConfig(
+            independent_hole_geometry=independent, crossover_rate=0.0,
+            winner_directory=None, **settings,
+        ),
+    )
+    seed = optimizer.codec.from_geometry()
+    bevel_slice = slice(25, 31) if independent else slice(19, 20)
+    optimizer._repair_samples = []
+    rng = np.random.default_rng(42)
+    for _ in range(20):
+        optimizer._child(seed, seed, rng)
+        assert np.array_equal(
+            optimizer._repair_samples[-1][0][bevel_slice], seed[bevel_slice]
+        )
+
+
 def test_independent_holes_and_offspring_obey_coupled_constraints():
     bore, layout = seed_geometry()
     config = GeneticAlgorithmConfig(
@@ -573,8 +809,18 @@ def test_independent_holes_and_offspring_obey_coupled_constraints():
     extreme.hole_bevels_deg[:] = 90
     second = codec.repair(extreme.to_vector())
     rng = np.random.default_rng(42)
+    population = np.asarray([first, second])
+    scores = [
+        _CandidateScore(vector, {f"Degree_{degree}": 0.0 for degree in range(1, 8)},
+                        0.0, 0.0, 0.0)
+        for vector in population
+    ]
+    block_costs = optimizer._breeding_costs(scores)
     for vector in [first, second, *[
         optimizer._child(first, second, rng) for _ in range(40)
+    ], *[
+        optimizer._specialist_child(population, scores, block_costs, rng)
+        for _ in range(40)
     ]]:
         dna = GeometryDNA.from_vector(vector)
         decoded_bore, decoded_holes = codec.decode(vector)
@@ -661,6 +907,184 @@ def test_invalid_worker_count_rejected(workers):
         GeneticAlgorithmConfig(workers=workers)
 
 
+@pytest.mark.parametrize("passes", [-1, True, 1.5])
+def test_invalid_local_refinement_passes_rejected(passes):
+    with pytest.raises(ValueError, match="local_refinement_passes"):
+        GeneticAlgorithmConfig(local_refinement_passes=passes)
+
+
+@pytest.mark.parametrize("independent", [False, True])
+@pytest.mark.parametrize("endhole", [False, True])
+def test_local_refinement_finds_single_gene_improvement(monkeypatch, independent, endhole):
+    bore, layout = seed_geometry()
+    optimizer = GeneticGeometryOptimizer(
+        SUPPORTED_KEYS["Soprano_D"], IRISH_FOLK_HYBRID, bore, layout,
+        config=GeneticAlgorithmConfig(
+            independent_hole_geometry=independent, optimize_endhole=endhole,
+            retune_closed_root=False, local_refinement_passes=3, workers=1,
+            winner_directory=None, max_outer_diameter_m=0.018,
+        ),
+    )
+    seed = optimizer.codec.from_geometry()
+    target = seed[13] + 0.0002
+    seen = []
+
+    def score(vector, notes, *, retune):
+        seen.append(vector.copy())
+        cost = float(((vector[13] - target) / 0.0001) ** 2)
+        return _CandidateScore(vector.copy(), {"Degree_2": cost}, cost, cost, 0.0)
+
+    monkeypatch.setattr(optimizer, "_score", score)
+    initial = score(seed, ("Degree_2",), retune=False)
+    refined, passes = optimizer._refine_local(initial, ("Degree_2",), None)
+
+    assert refined.vector[13] == pytest.approx(target)
+    assert refined.cost == pytest.approx(0.0)
+    assert passes == 3  # Two improvements and one pass confirming a local optimum.
+    assert optimizer._evaluations == len(seen) - 1
+    assert all(np.array_equal(optimizer.codec.repair(vector), vector) for vector in seen)
+    for index in range(len(seed)):
+        assert any(abs(vector[index] - seed[index]) > 1e-10 for vector in seen), index
+
+
+def test_local_refinement_respects_fixed_bevel_and_rank(monkeypatch):
+    bore, layout = seed_geometry()
+    optimizer = GeneticGeometryOptimizer(
+        SUPPORTED_KEYS["Soprano_D"], IRISH_FOLK_HYBRID, bore, layout,
+        config=GeneticAlgorithmConfig(
+            optimize_bevel=False, local_refinement_passes=1, workers=1,
+            winner_directory=None,
+        ),
+    )
+    seed = optimizer.codec.from_geometry()
+    seen = []
+
+    def score(vector, notes, *, retune):
+        seen.append(vector.copy())
+        # A lower cost must not defeat a candidate with a better root violation.
+        return _CandidateScore(vector.copy(), {"Degree_1": 0.0}, -1.0, -1.0, 1.0)
+
+    monkeypatch.setattr(optimizer, "_score", score)
+    initial = _CandidateScore(seed, {"Degree_1": 0.0}, 0.0, 0.0, 0.0)
+    refined, passes = optimizer._refine_local(initial, ("Degree_1",), None)
+
+    assert refined is initial
+    assert passes == 1
+    assert seen and all(vector[19] == seed[19] for vector in seen)
+
+
+@pytest.mark.parametrize("passes", [0, 3])
+def test_local_refinement_integrates_results_archive_and_logbook(tmp_path, monkeypatch, passes):
+    bore, layout = seed_geometry()
+    optimizer = GeneticGeometryOptimizer(
+        SUPPORTED_KEYS["Soprano_D"], IRISH_FOLK_HYBRID, bore, layout,
+        config=GeneticAlgorithmConfig(
+            population_size=4, generations=1, retune_closed_root=False, workers=1,
+            local_refinement_passes=passes, winner_directory=tmp_path / "winners",
+            logbook_directory=tmp_path / "logs",
+        ),
+    )
+    seed = optimizer.codec.from_geometry()
+    target = seed[13] + 0.0002
+
+    def score(vector, notes, *, retune):
+        cost = float(((vector[13] - target) / 0.0001) ** 2)
+        cost += float(np.sum(((vector[:13] - seed[:13]) / 0.0001) ** 2) * 0.001)
+        cost += float(np.sum(((vector[14:19] - seed[14:19]) / 0.0001) ** 2) * 0.001)
+        cost += float((vector[19] / 5.0) ** 2 * 0.001)
+        return _CandidateScore(vector.copy(), {"Degree_2": cost}, cost, cost, 0.0)
+
+    monkeypatch.setattr(optimizer, "_score", score)
+    monkeypatch.setattr(
+        optimizer, "_initial_population",
+        lambda seed, rng, winners=(): np.asarray([
+            seed + np.eye(1, len(seed), 1)[0] * (index * 0.0001)
+            for index in range(optimizer.config.population_size)
+        ]),
+    )
+    result = optimizer.optimize(["Degree_2"])
+    assert result.logbook_path is not None
+    recorded = json.loads(result.logbook_path.read_text(encoding="utf-8"))
+    assert recorded["config"]["local_refinement_passes"] == passes
+    assert recorded["result"]["local_refinement_evaluations"] == result.local_refinement_evaluations
+    assert recorded["result"]["local_refinement_passes_completed"] == result.local_refinement_passes_completed
+    assert result.evaluations >= 1 + result.local_refinement_evaluations
+    if passes:
+        assert result.local_refinement_start_cost == pytest.approx(4.0)
+        assert result.final_cost == pytest.approx(0.0)
+        assert result.local_refinement_passes_completed >= 3
+        assert result.local_refinement_evaluations > 0
+        archive = optimizer._winner_archive(("Degree_2",))
+        assert archive is not None
+        assert tuple(result.dna.to_vector()) in archive.load()
+    else:
+        assert result.local_refinement_start_cost is None
+        assert result.local_refinement_evaluations == 0
+        assert result.local_refinement_passes_completed == 0
+        assert 0.0 <= result.final_cost <= result.initial_cost
+
+
+def test_local_refinement_each_generation_affects_breeding_and_progress(tmp_path, monkeypatch):
+    bore, layout = seed_geometry()
+    optimizer = GeneticGeometryOptimizer(
+        SUPPORTED_KEYS["Soprano_D"], IRISH_FOLK_HYBRID, bore, layout,
+        config=GeneticAlgorithmConfig(
+            population_size=4, generations=3, elite_count=1,
+            mutation_rate=0.0, local_refinement_passes=1, random_seed=42,
+            retune_closed_root=False, workers=1, winner_directory=None,
+            logbook_directory=tmp_path,
+        ),
+    )
+    seed = optimizer.codec.from_geometry()
+    target = seed[13] + 0.0005
+    breeding_bests = []
+    reports = []
+
+    def score(vector, notes, *, retune):
+        cost = float(((vector[13] - target) / 0.0001) ** 2)
+        return _CandidateScore(vector.copy(), {"Degree_2": cost}, cost, cost, 0.0)
+
+    def breed(population, scores, blocks, rng):
+        best = min(scores, key=lambda score: score.rank)
+        breeding_bests.append((best.cost, population[np.argmin([s.cost for s in scores])][13]))
+        return best.vector.copy()
+
+    def replacement(seed, rng, seen):
+        for offset in range(1, 100):
+            candidate = seed.copy()
+            candidate[1] += offset * 0.0001
+            key = optimizer._individual_key(candidate)
+            if key not in seen:
+                seen.add(key)
+                return candidate
+        raise AssertionError("Could not create a distinct replacement")
+
+    monkeypatch.setattr(optimizer, "_score", score)
+    monkeypatch.setattr(
+        optimizer, "_initial_population",
+        lambda seed, rng, winners=(): np.asarray([
+            seed + np.eye(1, len(seed), 1)[0] * (index * 0.0001)
+            for index in range(optimizer.config.population_size)
+        ]),
+    )
+    monkeypatch.setattr(optimizer, "_specialist_child", breed)
+    monkeypatch.setattr(optimizer, "_new_random_individual", replacement)
+    result = optimizer.optimize(["Degree_2"], progress_callback=lambda *args: reports.append(args))
+    payload = json.loads(result.logbook_path.read_text(encoding="utf-8"))
+    history = payload["generation_history"]
+
+    assert [row["best_cost"] for row in history] == pytest.approx([16, 9, 4])
+    assert [report[1] for report in reports] == pytest.approx([16, 9, 4])
+    assert [breeding_bests[index * 3][0] for index in range(3)] == pytest.approx([16, 9, 4])
+    assert [breeding_bests[index * 3][1] for index in range(3)] == pytest.approx(
+        [seed[13] + step * 0.0001 for step in (1, 2, 3)]
+    )
+    assert all(row["local_refinement_passes_completed"] == 1 for row in history)
+    assert sum(row["local_refinement_evaluations"] for row in history) <= result.local_refinement_evaluations
+    assert all(report[3] == row["unique_candidates_scored"] for report, row in zip(reports, history))
+    assert result.final_cost <= history[-1]["best_cost"]
+
+
 def test_worker_count_respects_auto_and_population(monkeypatch):
     import tin_whistle_openwind.genetic_optimizer as module
 
@@ -685,7 +1109,7 @@ def test_parallel_and_serial_openwind_results_match():
         retune_closed_root=False, root_relative_q=True, include_second_register=True,
         winner_directory=None, workers=1,
         independent_hole_geometry=True, optimize_endhole=True,
-        q_reward_weight=1.0,
+        q_reward_weight=1.0, local_refinement_passes=1,
     )
     notes = ["Degree_1", "Degree_2", "Octave_Degree_1", "Octave_Degree_2"]
     reports = []
@@ -707,6 +1131,9 @@ def test_parallel_and_serial_openwind_results_match():
     assert parallel.relative_cent_errors == pytest.approx(serial.relative_cent_errors)
     assert parallel.q_factors == pytest.approx(serial.q_factors)
     assert parallel.evaluations == serial.evaluations
+    assert parallel.local_refinement_evaluations == serial.local_refinement_evaluations
+    assert parallel.local_refinement_passes_completed == serial.local_refinement_passes_completed == 2
+    assert parallel.local_refinement_start_cost == pytest.approx(serial.local_refinement_start_cost)
     assert reports[1] == pytest.approx(reports[0])
     assert parallel.final_cost == pytest.approx(parallel.final_pitch_cost - parallel.final_q_reward)
     assert 0 < parallel.final_q_reward < 1

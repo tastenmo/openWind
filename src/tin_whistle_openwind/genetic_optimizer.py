@@ -9,7 +9,7 @@ import tempfile
 import uuid
 from concurrent.futures import ProcessPoolExecutor
 from contextlib import ExitStack
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime, timezone
 from pathlib import Path
 from time import perf_counter
@@ -42,6 +42,7 @@ from .optimizer import (
 )
 from .resonances import resonance_peak_rows
 from .genetic_winners import WinnerArchive
+from .pareto import pareto_order, pareto_select
 from .tuning import (
     DEGREE_LABELS,
     SECOND_REGISTER_FINGERINGS,
@@ -161,6 +162,8 @@ class GeneticAlgorithmConfig:
     workers: int | None = None
     winner_directory: Path | str | None = DEFAULT_DATA_DIR / "ga-winners"
     logbook_directory: Path | str | None = None
+    local_refinement_passes: int = 0
+    pareto: bool = False
 
     def __post_init__(self) -> None:
         if not isinstance(self.population_size, int) or isinstance(self.population_size, bool):
@@ -169,6 +172,12 @@ class GeneticAlgorithmConfig:
             raise ValueError("generations must be an integer.")
         if not isinstance(self.elite_count, int) or isinstance(self.elite_count, bool):
             raise ValueError("elite_count must be an integer.")
+        if (
+            not isinstance(self.local_refinement_passes, int)
+            or isinstance(self.local_refinement_passes, bool)
+            or self.local_refinement_passes < 0
+        ):
+            raise ValueError("local_refinement_passes must be a nonnegative integer.")
         if self.population_size < 4:
             raise ValueError("population_size must be at least 4.")
         if self.generations < 1:
@@ -195,6 +204,10 @@ class GeneticAlgorithmConfig:
             raise ValueError("random_seed must be a nonnegative integer or None.")
         if self.root_relative_q and self.retune_closed_root:
             raise ValueError("root_relative_q requires retune_closed_root=False.")
+        if not isinstance(self.pareto, bool):
+            raise ValueError("pareto must be a boolean.")
+        if self.pareto and not self.root_relative_q:
+            raise ValueError("pareto requires root_relative_q=True.")
         for name, value in (
             ("max_outer_diameter_m", self.max_outer_diameter_m),
             ("minimum_wall_m", self.minimum_wall_m),
@@ -310,6 +323,23 @@ class GeneticRepairDiagnostics:
 
 
 @dataclass
+class ParetoCandidate:
+    """One nondominated design with per-note objectives and acoustic diagnostics."""
+
+    dna: GeometryDNA
+    bore: TaperedBoreGeometry
+    layout: ToneholeLayout
+    objectives: dict[str, float]
+    cost: float
+    fitness: float
+    pitch_cost: float | None
+    q_reward: float
+    cent_errors: dict[str, float]
+    relative_cent_errors: dict[str, float]
+    q_factors: dict[str, float | None]
+
+
+@dataclass
 class GeneticOptimizationResult:
     """Best candidate and diagnostics from a genetic geometry search."""
 
@@ -335,10 +365,29 @@ class GeneticOptimizationResult:
     final_q_reward: float = 0.0
     repair_diagnostics: list[GeneticRepairDiagnostics] = field(default_factory=list)
     logbook_path: Path | None = None
+    local_refinement_start_cost: float | None = None
+    local_refinement_passes_completed: int = 0
+    local_refinement_evaluations: int = 0
+    pareto_front: list[ParetoCandidate] = field(default_factory=list)
 
     @property
     def improved(self) -> bool:
         return self.initial_cost - self.final_cost > 1e-6
+
+    def select_pareto(self, index: int) -> "GeneticOptimizationResult":
+        """Return a result selecting one retained design without changing the front."""
+        if not isinstance(index, int) or isinstance(index, bool) or not 0 <= index < len(self.pareto_front):
+            raise ValueError("Pareto candidate index is out of range.")
+        candidate = self.pareto_front[index]
+        root = candidate.cent_errors.get("Degree_1")
+        return replace(
+            self, bore=candidate.bore, layout=candidate.layout, dna=candidate.dna,
+            cent_errors=candidate.cent_errors, relative_cent_errors=candidate.relative_cent_errors,
+            q_factors=candidate.q_factors, final_cost=candidate.cost,
+            final_fitness=candidate.fitness, final_pitch_cost=candidate.pitch_cost,
+            final_q_reward=candidate.q_reward,
+            root_tuning_satisfied=None if root is None else abs(root) <= ROOT_TUNING_TOLERANCE_CENTS,
+        )
 
 
 @dataclass
@@ -356,6 +405,41 @@ class _CandidateScore:
     @property
     def rank(self) -> tuple[float, float]:
         return self.root_violation, self.cost if self.root_violation else self.fitness
+
+
+def _note_objective_names(notes: Sequence[str]) -> tuple[str, ...]:
+    return tuple(dict.fromkeys(
+        note.removeprefix("Octave_") if note in SECOND_REGISTER_FINGERINGS else note
+        for note in notes
+    ))
+
+
+def _note_objectives(
+    score: _CandidateScore, notes: Sequence[str], weight: float, scale: float,
+) -> dict[str, float]:
+    """Combine the available registers for each note; lower is better."""
+    groups: dict[str, list[tuple[str, float]]] = {
+        name: [] for name in _note_objective_names(notes)
+    }
+    for note in notes:
+        upper = note in SECOND_REGISTER_FINGERINGS
+        name = note.removeprefix("Octave_") if upper else note
+        groups[name].append((note, 0.4 if upper else 0.6))
+    objectives = {}
+    for name, entries in groups.items():
+        total = sum(register_weight for _, register_weight in entries)
+        value = 0.0
+        for note, register_weight in entries:
+            error = score.relative_errors[note]
+            q = score.q_factors[note]
+            if not np.isfinite(error) or (q is not None and (not np.isfinite(q) or q <= 0)):
+                raise ValueError("Pareto objectives require finite pitch errors and positive Q.")
+            reward = 0.0 if q is None else weight * q / (q + scale)
+            value += register_weight / total * (error ** 2 - reward)
+        if not np.isfinite(value):
+            raise ValueError("Pareto objective must be finite.")
+        objectives[name] = float(value)
+    return objectives
 
 
 _worker_optimizer: GeneticGeometryOptimizer | None = None
@@ -1007,7 +1091,7 @@ class GeneticGeometryOptimizer:
         return np.asarray(population)
 
     def _archive_context(self, notes: tuple[str, ...]) -> dict[str, Any]:
-        return {
+        context: dict[str, Any] = {
             "scoring_revision": 4,
             "genome_schema": 2 if self.config.independent_hole_geometry else 1,
             "key": asdict(self.key_config),
@@ -1033,6 +1117,11 @@ class GeneticGeometryOptimizer:
                 "q_reward_scale": self.config.q_reward_scale,
             },
         }
+        if self.config.pareto:
+            context["selection_mode"] = "pareto"
+            context["objective_names"] = _note_objective_names(notes)
+            context["objective_revision"] = 1
+        return context
     def _winner_archive(self, notes: tuple[str, ...]) -> WinnerArchive | None:
         if self.config.winner_directory is None:
             return None
@@ -1075,6 +1164,68 @@ class GeneticGeometryOptimizer:
         winner = min(contestants, key=lambda index: scores[index].rank)
         return population[winner]
 
+    @staticmethod
+    def _breeding_costs(
+        scores: Sequence[_CandidateScore],
+    ) -> list[np.ndarray | None]:
+        groups = [
+            (f"Degree_{degree}", f"Octave_Degree_{degree}")
+            + (("Octave_Degree_1",) if degree == 7 else ())
+            for degree in range(7, 1, -1)
+        ] + [("Degree_1", "Octave_Degree_1")]
+        block_costs: list[list[float]] = [[] for _ in groups]
+        for score in scores:
+            errors = score.relative_errors or score.errors
+            if not errors or not np.all(np.isfinite(list(errors.values()))):
+                raise ValueError("Specialist breeding requires consistent finite pitch scores.")
+            for costs, notes in zip(block_costs, groups):
+                selected = {
+                    note: score.errors[note]
+                    if note in ("Degree_1", "Octave_Degree_1") else errors[note]
+                    for note in notes if note in errors
+                }
+                if selected:
+                    costs.append(sum(normalized_pitch_costs(selected).values()))
+        blocks = [np.asarray(costs) if costs else None for costs in block_costs]
+        if any(
+            costs is not None and (
+                len(costs) != len(scores) or not np.all(np.isfinite(costs))
+            )
+            for costs in blocks
+        ):
+            raise ValueError("Specialist breeding requires consistent finite pitch scores.")
+        return blocks
+
+    def _specialist_child(
+        self,
+        population: np.ndarray,
+        scores: Sequence[_CandidateScore],
+        block_costs: Sequence[np.ndarray | None],
+        rng: np.random.Generator,
+    ) -> np.ndarray:
+        child = self._tournament(population, scores, rng).copy()
+        if rng.random() < self.config.crossover_rate:
+            offsets = [1, 7, 13]
+            if self.config.independent_hole_geometry:
+                offsets += [19, 25]
+            for block, costs in enumerate(block_costs):
+                if costs is None:
+                    parent = self._tournament(population, scores, rng)
+                else:
+                    contestants = rng.integers(0, len(population), size=3)
+                    winner = min(
+                        contestants, key=lambda index: (costs[index], scores[index].rank)
+                    )
+                    parent = population[winner]
+                if block < 6:
+                    indices = [offset + block for offset in offsets]
+                    child[indices] = parent[indices]
+                else:
+                    child[0] = parent[0]
+                    if self.config.optimize_endhole:
+                        child[-1] = parent[-1]
+        return self._child(child, child, rng)
+
     def _child(
         self,
         first: np.ndarray,
@@ -1085,12 +1236,40 @@ class GeneticGeometryOptimizer:
         if rng.random() < self.config.crossover_rate:
             alpha = rng.random(size=first.shape)
             child = alpha * first + (1.0 - alpha) * second
+            inherit_first = rng.random(size=6) < 0.5
+            offsets = [1, 7, 13]
+            if self.config.independent_hole_geometry:
+                offsets += [19, 25]
+            for offset in offsets:
+                block = slice(offset, offset + 6)
+                child[block] = np.where(inherit_first, first[block], second[block])
+        bevel_slice = (
+            slice(25, 31) if self.config.independent_hole_geometry else slice(19, 20)
+        )
         mutation_mask = rng.random(size=child.shape) < self.config.mutation_rate
+        bevel_mask = mutation_mask[bevel_slice].copy()
+        mutation_mask[bevel_slice] = False
         scales = self._mutation_scales(child)
         child[mutation_mask] += (
             rng.normal(size=np.count_nonzero(mutation_mask))
             * scales[mutation_mask]
         )
+        if self.config.optimize_bevel and self.config.mutation_scale > 0:
+            angles = child[bevel_slice].copy()
+            selected = np.asarray([
+                self.codec._quantize_bevel(angle) for angle in angles[bevel_mask]
+            ])
+            steps = rng.choice(
+                [-BEVEL_RESOLUTION_DEG, BEVEL_RESOLUTION_DEG], size=len(selected)
+            )
+            proposed = selected + steps
+            # Reflect endpoint steps so mutation does not round back to the same angle.
+            angles[bevel_mask] = np.where(
+                (proposed < 0) | (proposed > MAX_BEVEL_DEG),
+                selected - steps,
+                proposed,
+            )
+            child[bevel_slice] = angles
         repaired = self.codec.repair(child)
         if self._repair_samples is not None:
             self._repair_samples.append((child.copy(), repaired.copy()))
@@ -1132,6 +1311,197 @@ class GeneticGeometryOptimizer:
             changed_fraction=np.mean(np.abs(before - after) > 1e-12, axis=0),
         )
 
+    def _local_neighbors(self, vector: np.ndarray) -> list[np.ndarray]:
+        neighbors: dict[tuple[float, ...], np.ndarray] = {}
+        for index in range(len(vector)):
+            is_bevel = (
+                25 <= index < 31 if self.config.independent_hole_geometry
+                else index == 19
+            )
+            if is_bevel and not self.config.optimize_bevel:
+                continue
+            step = BEVEL_RESOLUTION_DEG if is_bevel else GEOMETRY_RESOLUTION_M
+            for direction in (-1, 1):
+                proposal = vector.copy()
+                proposal[index] += direction * step
+                repaired = self.codec.repair(proposal)
+                key = self._individual_key(repaired)
+                if key != self._individual_key(vector):
+                    neighbors[key] = repaired
+        return list(neighbors.values())
+
+    def _refine_local(
+        self,
+        best: _CandidateScore,
+        notes: tuple[str, ...],
+        executor: ProcessPoolExecutor | None,
+    ) -> tuple[_CandidateScore, int]:
+        completed = 0
+        for _ in range(self.config.local_refinement_passes):
+            neighbors = self._local_neighbors(best.vector)
+            completed += 1
+            if not neighbors:
+                break
+            scores = self._evaluate_population(neighbors, notes, executor)
+            candidate = min(scores, key=lambda score: score.rank)
+            if candidate.rank >= best.rank:
+                break
+            best = candidate
+        return best, completed
+
+    def _objective_matrix(
+        self, scores: Sequence[_CandidateScore], notes: tuple[str, ...],
+    ) -> np.ndarray:
+        return np.asarray([
+            list(_note_objectives(
+                score, notes, self.config.q_reward_weight, self.config.q_reward_scale
+            ).values())
+            for score in scores
+        ])
+
+    def _pareto_front(
+        self, scores: Sequence[_CandidateScore], notes: tuple[str, ...],
+    ) -> list[_CandidateScore]:
+        unique = {self._individual_key(score.vector): score for score in scores}
+        candidates = list(unique.values())
+        if not candidates:
+            return []
+        values = self._objective_matrix(candidates, notes)
+        chosen = pareto_select(values, 100, front_only=True)
+        ranks, _ = pareto_order(values)
+        scalar_best = min(
+            (index for index in range(len(candidates)) if ranks[index] == 0),
+            key=lambda index: candidates[index].rank,
+        )
+        if scalar_best not in chosen:
+            chosen[-1] = scalar_best
+        return [candidates[index] for index in chosen]
+
+    def _pareto_candidate(
+        self, score: _CandidateScore, notes: tuple[str, ...],
+    ) -> ParetoCandidate:
+        bore, layout = self.codec.decode(score.vector)
+        return ParetoCandidate(
+            dna=GeometryDNA.from_vector(score.vector),
+            bore=bore,
+            layout=layout,
+            objectives=_note_objectives(
+                score, notes, self.config.q_reward_weight, self.config.q_reward_scale,
+            ),
+            cost=score.cost,
+            fitness=score.fitness,
+            pitch_cost=score.pitch_cost,
+            q_reward=score.q_reward,
+            cent_errors=score.errors,
+            relative_cent_errors=score.relative_errors,
+            q_factors=score.q_factors,
+        )
+
+    def _refine_pareto(
+        self,
+        start: _CandidateScore,
+        front: list[_CandidateScore],
+        notes: tuple[str, ...],
+        executor: ProcessPoolExecutor | None,
+    ) -> tuple[list[_CandidateScore], int]:
+        current = start
+        visited = {self._individual_key(current.vector)}
+        completed = 0
+        for _ in range(self.config.local_refinement_passes):
+            neighbors = self._local_neighbors(current.vector)
+            completed += 1
+            if not neighbors:
+                break
+            scores = self._evaluate_population(neighbors, notes, executor)
+            front = self._pareto_front([*front, *scores], notes)
+            unvisited = [
+                candidate for candidate in front
+                if self._individual_key(candidate.vector) not in visited
+                and any(
+                    self._individual_key(candidate.vector) == self._individual_key(score.vector)
+                    for score in scores
+                )
+            ]
+            if not unvisited:
+                break
+            current = unvisited[0]
+            visited.add(self._individual_key(current.vector))
+        return front, completed
+
+    def _evolve_pareto(
+        self,
+        population: np.ndarray,
+        seed: np.ndarray,
+        notes: tuple[str, ...],
+        rng: np.random.Generator,
+        executor: ProcessPoolExecutor | None,
+        progress_callback: Callable[[int, float, float, int], None] | None,
+        repair_diagnostics: list[GeneticRepairDiagnostics],
+        generation_history: list[dict[str, int | float]],
+        local_history: list[tuple[float, int, int]],
+        baseline: _CandidateScore,
+        archived_scores: Sequence[_CandidateScore],
+    ) -> list[_CandidateScore]:
+        scores = self._evaluate_population(population, notes, executor)
+        front = self._pareto_front([baseline, *scores, *archived_scores], notes)
+        for generation in range(1, self.config.generations + 1):
+            local_passes = local_evaluations = 0
+            start = front[(generation - 1) % len(front)]
+            if self.config.local_refinement_passes:
+                evaluations_before = self._evaluations
+                front, local_passes = self._refine_pareto(start, front, notes, executor)
+                local_evaluations = self._evaluations - evaluations_before
+                local_history.append((start.cost, local_passes, local_evaluations))
+            pool = list({self._individual_key(s.vector): s for s in [*scores, *front]}.values())
+            chosen = pareto_select(self._objective_matrix(pool, notes), self.config.population_size)
+            scores = [pool[index] for index in chosen]
+            population = np.asarray([score.vector for score in scores])
+            ranks, crowding = pareto_order(self._objective_matrix(scores, notes))
+
+            def tournament() -> np.ndarray:
+                contestants = rng.integers(0, len(scores), size=2)
+                winner = min(contestants, key=lambda i: (ranks[i], -crowding[i], int(i)))
+                return population[winner]
+
+            offspring = []
+            seen: set[tuple[float, ...]] = set()
+            samples: list[tuple[np.ndarray, np.ndarray]] = []
+            self._repair_samples = samples
+            duplicate_count = 0
+            while len(offspring) < self.config.population_size:
+                child = self._child(tournament(), tournament(), rng)
+                key = self._individual_key(child)
+                if key in seen:
+                    duplicate_count += 1
+                    child = self._new_random_individual(seed, rng, seen)
+                else:
+                    seen.add(key)
+                offspring.append(child)
+            self._repair_samples = None
+            if samples:
+                repair_diagnostics.append(
+                    self._summarize_repair(generation, seed, duplicate_count, samples)
+                )
+            children = self._evaluate_population(offspring, notes, executor)
+            front = self._pareto_front([*front, *children], notes)
+            pool = list({self._individual_key(s.vector): s for s in [*scores, *children]}.values())
+            selected = pareto_select(self._objective_matrix(pool, notes), self.config.population_size)
+            scores = [pool[index] for index in selected]
+            best = min(front, key=lambda score: score.rank)
+            generation_history.append({
+                "generation": generation,
+                "best_cost": best.cost,
+                "best_fitness": best.fitness,
+                "unique_candidates_scored": self._evaluations,
+                "local_refinement_start_cost": start.cost,
+                "local_refinement_passes_completed": local_passes,
+                "local_refinement_evaluations": local_evaluations,
+                "pareto_front_size": len(front),
+            })
+            if progress_callback is not None:
+                progress_callback(generation, best.cost, best.fitness, self._evaluations)
+        return front
+
     def optimize(
         self,
         notes: Sequence[str] | None = None,
@@ -1151,6 +1521,8 @@ class GeneticGeometryOptimizer:
         unknown_notes = set(selected_notes) - set(available_notes)
         if unknown_notes:
             raise ValueError(f"Unknown tuning notes: {sorted(unknown_notes)}.")
+        if self.config.pareto and len(set(selected_notes)) != len(selected_notes):
+            raise ValueError("Pareto scoring requires distinct notes.")
 
         started_at = datetime.now(timezone.utc)
         started = perf_counter()
@@ -1158,13 +1530,27 @@ class GeneticGeometryOptimizer:
         self._evaluations = 0
         repair_diagnostics: list[GeneticRepairDiagnostics] = []
         generation_history: list[dict[str, int | float]] = []
+        local_history: list[tuple[float, int, int]] = []
         rng = np.random.default_rng(self.config.random_seed)
         initial_rng_state = rng.bit_generator.state
         seed = self.codec.from_geometry()
         baseline = self._score(seed, selected_notes, retune=False)
+        pareto_front: list[_CandidateScore] = []
+        local_start_cost = None
+        local_passes = 0
+        local_evaluations = 0
         archive = self._winner_archive(selected_notes)
         saved = archive.load() if archive is not None else []
-        if archive is not None and any(len(genome) != len(seed) for genome in saved):
+        saved_scores: list[_CandidateScore] = []
+        scalar_saved: list[tuple[float, ...]] = []
+        if self.config.pareto and archive is not None:
+            scalar_context = dict(archive.context)
+            for key in ("selection_mode", "objective_names", "objective_revision"):
+                del scalar_context[key]
+            scalar_saved = WinnerArchive(archive.path.parent, scalar_context).load()
+        if archive is not None and any(
+            len(genome) != len(seed) for genome in [*saved, *scalar_saved]
+        ):
             raise ValueError(f"Invalid genome length in genetic winner archive: {archive.path}")
 
         with ExitStack() as stack:
@@ -1180,31 +1566,85 @@ class GeneticGeometryOptimizer:
                         self.config,
                     ),
                 ))
-            if saved:
-                scores = self._evaluate_population(
-                    [np.asarray(genome, dtype=float) for genome in saved],
+            if saved or scalar_saved:
+                saved_scores = self._evaluate_population(
+                    [np.asarray(genome, dtype=float) for genome in [*scalar_saved, *saved]],
                     selected_notes,
                     executor,
                 )
-                winners = [score.vector for score in sorted(scores, key=lambda score: score.rank)]
+                if self.config.pareto:
+                    scalar_scores = sorted(
+                        saved_scores[:len(scalar_saved)], key=lambda score: score.rank
+                    )
+                    pareto_scores = saved_scores[len(scalar_saved):]
+                    order = (
+                        pareto_select(self._objective_matrix(pareto_scores, selected_notes),
+                                      len(pareto_scores))
+                        if pareto_scores else []
+                    )
+                    winners = [score.vector for score in scalar_scores] + [
+                        pareto_scores[index].vector for index in order
+                    ]
+                else:
+                    winners = [
+                        score.vector for score in sorted(saved_scores, key=lambda score: score.rank)
+                    ]
                 population = self._initial_population(seed, rng, winners)
             else:
                 population = self._initial_population(seed, rng)
             try:
-                best = self._evolve(
-                    population, seed, selected_notes, rng, executor, progress_callback,
-                    repair_diagnostics, generation_history,
-                )
+                if self.config.pareto:
+                    pareto_front = self._evolve_pareto(
+                        population, seed, selected_notes, rng, executor, progress_callback,
+                        repair_diagnostics, generation_history, local_history, baseline,
+                        saved_scores,
+                    )
+                    best = min(pareto_front, key=lambda score: score.rank)
+                    if self.config.local_refinement_passes:
+                        evaluations_before = self._evaluations
+                        pareto_front, passes = self._refine_pareto(
+                            best, pareto_front, selected_notes, executor
+                        )
+                        local_history.append((
+                            best.cost, passes, self._evaluations - evaluations_before
+                        ))
+                        best = min(pareto_front, key=lambda score: score.rank)
+                else:
+                    best = self._evolve(
+                        population, seed, selected_notes, rng, executor, progress_callback,
+                        repair_diagnostics, generation_history, local_history,
+                    )
+                    if baseline.rank <= best.rank:
+                        best = baseline
+                    if self.config.local_refinement_passes:
+                        start_cost = best.cost
+                        evaluations_before = self._evaluations
+                        best, passes = self._refine_local(best, selected_notes, executor)
+                        local_history.append((start_cost, passes, self._evaluations - evaluations_before))
             finally:
                 self._repair_samples = None
 
-        if baseline.rank <= best.rank:
-            best = baseline
+        if local_history:
+            local_start_cost = local_history[0][0]
+            local_passes = sum(row[1] for row in local_history)
+            local_evaluations = sum(row[2] for row in local_history)
         if archive is not None:
-            archive.merge([
-                (self._individual_key(score.vector), score.rank)
-                for score in [baseline, *self._cache.values()]
-            ])
+            if self.config.pareto:
+                archive.merge_pareto([
+                    (
+                        self._individual_key(score.vector), score.rank,
+                        tuple(_note_objectives(
+                            score, selected_notes, self.config.q_reward_weight,
+                            self.config.q_reward_scale,
+                        ).values()),
+                    )
+                    for score in pareto_front
+                ])
+            else:
+                archive.merge([
+                    (self._individual_key(score.vector), score.rank)
+                    for score in [baseline, *self._cache.values()]
+                ])
         best_vector = best.vector
         bore, layout = self.codec.decode(best_vector)
         root_error = best.errors.get("Degree_1")
@@ -1235,6 +1675,13 @@ class GeneticGeometryOptimizer:
             initial_q_reward=baseline.q_reward,
             final_q_reward=best.q_reward,
             repair_diagnostics=repair_diagnostics,
+            local_refinement_start_cost=local_start_cost,
+            local_refinement_passes_completed=local_passes,
+            local_refinement_evaluations=local_evaluations,
+            pareto_front=[
+                self._pareto_candidate(score, selected_notes)
+                for score in sorted(pareto_front, key=lambda score: score.rank)
+            ],
         )
         if self.config.logbook_directory is not None:
             result_data = asdict(result)
@@ -1250,6 +1697,7 @@ class GeneticGeometryOptimizer:
                         "path": archive.path if archive is not None else None,
                         "context": self._archive_context(selected_notes),
                         "saved_genomes_at_start": saved,
+                        "scalar_warm_start_genomes": scalar_saved,
                     },
                     "initial_rng_state": initial_rng_state,
                     "seed_genome": seed,
@@ -1269,15 +1717,31 @@ class GeneticGeometryOptimizer:
         progress_callback: Callable[[int, float, float, int], None] | None,
         repair_diagnostics: list[GeneticRepairDiagnostics],
         generation_history: list[dict[str, int | float]],
+        local_history: list[tuple[float, int, int]],
     ) -> _CandidateScore:
         for generation in range(1, self.config.generations + 1):
             scores = self._evaluate_population(population, selected_notes, executor)
-            generation_best = min(scores, key=lambda score: score.rank)
+            best_index = min(range(len(scores)), key=lambda index: scores[index].rank)
+            generation_best = scores[best_index]
+            local_passes = local_evaluations = 0
+            start_cost = generation_best.cost
+            if self.config.local_refinement_passes:
+                evaluations_before = self._evaluations
+                refined, local_passes = self._refine_local(generation_best, selected_notes, executor)
+                local_evaluations = self._evaluations - evaluations_before
+                local_history.append((start_cost, local_passes, local_evaluations))
+                if refined.rank < generation_best.rank:
+                    population[best_index] = refined.vector
+                    scores[best_index] = refined
+                    generation_best = refined
             generation_history.append({
                 "generation": generation,
                 "best_cost": generation_best.cost,
                 "best_fitness": generation_best.fitness,
                 "unique_candidates_scored": self._evaluations,
+                "local_refinement_start_cost": start_cost,
+                "local_refinement_passes_completed": local_passes,
+                "local_refinement_evaluations": local_evaluations,
             })
             if progress_callback is not None:
                 progress_callback(
@@ -1294,10 +1758,11 @@ class GeneticGeometryOptimizer:
             samples: list[tuple[np.ndarray, np.ndarray]] = []
             self._repair_samples = samples
             duplicate_count = 0
+            block_costs = self._breeding_costs(scores)
             while len(next_population) < self.config.population_size:
-                first = self._tournament(population, scores, rng)
-                second = self._tournament(population, scores, rng)
-                child = self._child(first, second, rng)
+                child = self._specialist_child(
+                    population, scores, block_costs, rng
+                )
                 key = self._individual_key(child)
                 if key in seen:
                     duplicate_count += 1

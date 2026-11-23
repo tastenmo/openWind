@@ -114,10 +114,63 @@ The best 10 distinct candidates are saved automatically in
 mouthpiece, constraints and scoring settings. Saved candidates are rescored
 before use; they do not displace the seed, and a small population admits only
 as many as fit. Rescoring the archive can add up to 10 evaluations before the
-first generation. Set `winner_directory=None` to disable loading and saving, or
+first generation in scalar mode; Pareto mode can additionally rescore up to
+100 stored front candidates. Set `winner_directory=None` to disable loading and saving, or
 set another directory path. Archives change the initial population, so a fixed
 random seed is reproducible only with the same archive snapshot. Restart a
 running notebook kernel after updating the optimizer code.
+
+Set `local_refinement_passes` to a positive integer to enable local refinement
+in every generation (API default: 0; genetic notebook: 3). In scalar mode,
+the best candidate is refined before selection and breeding. Each pass proposes one
+0.1 mm or 5-degree step in either direction for every enabled gene, and repairs
+and deduplicates the proposals. Repair may also adjust coupled genes.
+In scalar mode, the best-ranked improvement is selected, and the search stops
+early when no neighbor improves the rank; it does not prove a global optimum.
+The improved candidate enters selection, breeding and elitism,
+and the better of the final offspring population and baseline is also refined
+after the last generation. Each refinement can add at most two candidate
+evaluations per enabled gene per pass, before cache hits and duplicates, so
+enabling this substantially increases runtime. Generation progress is reported
+after refinement; logbook generation rows include its starting cost, passes
+and new evaluations. In Pareto mode each report follows offspring evaluation,
+while scalar mode reports before breeding. The result's `local_refinement_start_cost` is the first
+generation's pre-refinement cost (in Pareto mode, the selected front candidate's
+cost); `local_refinement_passes_completed` and
+`local_refinement_evaluations` are totals across all generations and the final
+refinement. The final cost includes both breeding and refinement, not only
+refinement. Evaluations are included in the total and considered for the
+winner archive. A lower cost need not imply a smaller root error.
+
+The genetic notebook enables `pareto=True` (API default: `False`). Pareto mode
+requires `root_relative_q=True` and keeps the existing scalar search unchanged
+when disabled. Each note has one minimization objective: for each available
+register, squared scoring error minus `q_reward_weight * Q/(Q+q_reward_scale)`,
+combined 60/40 lower/upper and renormalized when only one register exists. The
+fork has only a lower-register objective. Roots use absolute errors; other notes
+use errors relative to their register root. Missing resonance retains the
+1200-cent penalty and unresolved Q earns zero. The 10x root weight applies to
+the scalar comparison cost, not the per-note Pareto objectives.
+
+Pareto mode uses nondomination rank and NSGA-II crowding for parent tournaments
+and combined parent/offspring survival. Each generation locally refines a
+rotating front candidate, considering its neighbors against the front instead
+of requiring scalar improvement. Rescored archive candidates are considered
+for the front even if they do not fit in the initial population. At most 100 non-dominated designs are kept
+using crowding; this is a bounded approximation, not the complete historical
+front. A separate context-keyed Pareto archive preserves these trade-offs and
+also imports compatible scalar winners as warm-start candidates without
+modifying the scalar archive. The selected `result.bore`/`layout` is the
+lowest scalar-cost design on the retained front; it is not necessarily best
+for every note. `result.pareto_front` exposes each design's geometry, objective
+values, absolute and relative errors, and Q factors. The logbook records the
+front and per-generation front size. Review trade-offs in the genetic notebook
+or the saved-winner review notebook. `result.select_pareto(index)` returns a
+result with the chosen design and its own scores, without altering the front.
+When using the pipeline, assign that result to `pipeline.genetic_result` before
+finalizing its bore and layout; the genetic notebook does this via
+`PARETO_INDEX`. The scalar cost is a selection aid, not the Pareto selection
+objective.
 
 Set `logbook_directory` to a directory to save each completed GA run as a
 separate JSON file. The genetic notebook uses `data/ga-logbook/`; the API
@@ -157,6 +210,35 @@ and bore-side conical bevel in 5-degree steps from 0 to 30 degrees. Configure
 Local exterior radii may vary; this is not a uniform cylindrical outer surface.
 The fixed inlet must fit the body envelope or the optimizer raises an error.
 Constraints are reapplied after crossover and mutation.
+
+Crossover inherits each corresponding hole's position, local bore radius and
+diameter together from one parent. Independent-hole genomes
+also inherit that hole's chimney height and bevel from the same parent.
+In scalar mode, breeding uses block-specific, three-candidate tournaments when crossover
+is enabled by `crossover_rate`. From L1 to R3, hole tournaments score degrees
+7 to 2 and their upper-register counterparts. L1 also scores the vented upper
+root. A separate root tournament selects pipe length and the optional endhole
+radius together. Root errors are absolute; other errors use the relative
+scoring inputs when available, or absolute errors in the legacy scoring modes.
+Each block score is a normalized weighted mean squared pitch error, using
+60/40 register weights and 10x root weights, renormalized for its scored notes.
+Each scored block always uses its specialist tournament winner, even if its
+block score exceeds that candidate's global pitch cost. Blocks without
+associated scored notes use global selection. The fork remains part of global scoring only, and the
+legacy shared bevel comes from a global parent.
+Elites and final results still use the full global objective, and assembled
+children are evaluated against all selected targets. Specialist scores reuse
+existing note evaluations; they do not require additional acoustic sweeps.
+When crossover is skipped, a global parent is copied before mutation.
+
+Mutation remains per gene: dimensional genes keep their
+Gaussian mutations, while selected bevel genes move by exactly +5 or -5 degrees
+before repair. At 0 and 30 degrees the step is reflected inward. Bevel steps
+use `mutation_rate`, are disabled by `optimize_bevel=False` or
+`mutation_scale=0`, and otherwise do not shrink with `mutation_scale`.
+Repair can still modify inherited blocks or restrict bevel steps to fit the
+neighboring holes and local bore. These operators change random-seed trajectories;
+restart a running notebook kernel to use them.
 
 `result.repair_diagnostics` reports offspring proposals by breeding generation:
 per-gene standard deviations before and after repair (mm or degrees), the

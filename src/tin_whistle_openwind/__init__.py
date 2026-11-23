@@ -12,6 +12,7 @@ from .genetic_optimizer import (
 	GeneticOptimizationResult,
 	GeneticRepairDiagnostics,
 	GeometryDNA,
+	ParetoCandidate,
 	optimize_geometry_genetically,
 )
 from .keys import SUPPORTED_KEYS, WhistleKeyConfig
@@ -32,6 +33,7 @@ __all__ = [
 	"GeneticOptimizationResult",
 	"GeneticRepairDiagnostics",
 	"GeometryDNA",
+	"ParetoCandidate",
 	"IRISH_FOLK_HYBRID",
 	"InverseToneholeOptimizationResult",
 	"InverseToneholeOptimizer",
