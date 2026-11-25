@@ -1424,7 +1424,10 @@ class GeneticGeometryOptimizer:
             ]
             if not unvisited:
                 break
-            current = unvisited[0]
+            candidate = min(unvisited, key=lambda score: score.rank)
+            if candidate.rank >= current.rank:
+                break
+            current = candidate
             visited.add(self._individual_key(current.vector))
         return front, completed
 
@@ -1446,7 +1449,7 @@ class GeneticGeometryOptimizer:
         front = self._pareto_front([baseline, *scores, *archived_scores], notes)
         for generation in range(1, self.config.generations + 1):
             local_passes = local_evaluations = 0
-            start = front[(generation - 1) % len(front)]
+            start = min(front, key=lambda score: score.rank)
             if self.config.local_refinement_passes:
                 evaluations_before = self._evaluations
                 front, local_passes = self._refine_pareto(start, front, notes, executor)

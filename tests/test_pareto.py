@@ -110,11 +110,21 @@ def test_pareto_search_retains_tradeoffs_and_logs(tmp_path, monkeypatch):
         cost = sum(e * e for e in errors.values())
         return _CandidateScore(vector.copy(), errors, cost, cost, 0.0, errors, dict.fromkeys(notes))
 
+    original_refine = opt._refine_pareto
+    refinement_starts = []
+
+    def record_refinement_start(start, front, notes, executor):
+        refinement_starts.append((start, front))
+        return original_refine(start, front, notes, executor)
+
     monkeypatch.setattr(opt, "_score", score)
+    monkeypatch.setattr(opt, "_refine_pareto", record_refinement_start)
     reports = []
     result = opt.optimize(["Degree_1", "Degree_2"], progress_callback=lambda *args: reports.append(args))
     assert len(result.pareto_front) > 1
     assert result.final_cost == min(item.cost for item in result.pareto_front)
+    assert refinement_starts
+    assert all(start.rank == min(score.rank for score in front) for start, front in refinement_starts)
     values = np.asarray([list(item.objectives.values()) for item in result.pareto_front])
     assert np.all(pareto_order(values)[0] == 0)
     assert result.local_refinement_passes_completed > 0
@@ -146,7 +156,7 @@ def test_pareto_local_refinement_keeps_nondominated_tradeoff(monkeypatch):
         SUPPORTED_KEYS["Soprano_D"], IRISH_FOLK_HYBRID, bore, layout,
         config=GeneticAlgorithmConfig(
             pareto=True, root_relative_q=True, retune_closed_root=False,
-            local_refinement_passes=1, winner_directory=None, workers=1,
+            local_refinement_passes=3, winner_directory=None, workers=1,
         ),
     )
     a = opt.codec.from_geometry()
