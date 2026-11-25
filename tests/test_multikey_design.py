@@ -142,7 +142,7 @@ def test_conical_bore_side_hole_survives_acoustic_offset_and_export(monkeypatch)
         0.125, hole.radius_in_m, hole.radius_out_m, hole.chimney_height_m,
     ])
     pipeline = WhistleDesignPipeline("Soprano_D")
-    pipeline.genetic_result = SimpleNamespace(
+    pipeline.cma_result = SimpleNamespace(
         bore=bore, layout=layout, dna=SimpleNamespace(endhole_radius_m=None),
     )
     design = pipeline.run_stage_3_undercut_optimization(bore, layout)
@@ -245,20 +245,23 @@ def test_pipeline_uses_requested_mouthpiece_through_all_stages(monkeypatch):
         optimized_mouthpieces.append(mouthpiece)
         return SimpleNamespace(layout=layout, bore=bore)
 
-    def fake_optimize_genetically(
-        key_config, optimized_bore, optimized_layout, temperament, **kwargs
-    ):
-        return SimpleNamespace(
-            bore=optimized_bore,
-            layout=optimized_layout,
-            dna=SimpleNamespace(endhole_radius_m=0.0071),
-        )
+    class FakeCMAOptimizer:
+        def __init__(self, key_config, temperament, optimized_bore, optimized_layout, **kwargs):
+            self.bore = optimized_bore
+            self.layout = optimized_layout
+
+        def optimize(self, **kwargs):
+            return SimpleNamespace(
+                bore=self.bore,
+                layout=self.layout,
+                dna=SimpleNamespace(endhole_radius_m=0.0071),
+            )
 
     bevels = []
     monkeypatch.setattr(pipeline_module, "optimize_length_endhole", fake_optimize_length_endhole)
     monkeypatch.setattr(pipeline_module, "optimize_toneholes", fake_optimize_toneholes)
     monkeypatch.setattr(
-        pipeline_module, "optimize_geometry_genetically", fake_optimize_genetically
+        pipeline_module, "CMAGeometryOptimizer", FakeCMAOptimizer
     )
     monkeypatch.setattr(
         pipeline_module,
@@ -270,7 +273,7 @@ def test_pipeline_uses_requested_mouthpiece_through_all_stages(monkeypatch):
 
     pipeline.run_stage_1_length_endhole_optimization()
     pipeline.run_stage_2_tonehole_optimization(bore)
-    pipeline.run_genetic_refinement(bore, layout)
+    pipeline.run_cma_refinement(bore, layout)
     design = pipeline.run_stage_3_undercut_optimization(bore, layout)
 
     assert optimized_mouthpieces == [

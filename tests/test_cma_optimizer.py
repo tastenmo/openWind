@@ -1,0 +1,162 @@
+import json
+from time import perf_counter
+
+import numpy as np
+import pytest
+
+from tin_whistle_openwind.cma_optimizer import CMAAlgorithmConfig, CMAGeometryOptimizer
+from tin_whistle_openwind.genetic_optimizer import _CandidateScore
+from tin_whistle_openwind.geometry import TaperedBoreGeometry, UndercutTonehole
+from tin_whistle_openwind.keys import SUPPORTED_KEYS
+from tin_whistle_openwind.optimizer import ACTIVE_HOLE_LABELS, ToneholeLayout
+from tin_whistle_openwind.pipeline import WhistleDesignPipeline
+from tin_whistle_openwind.tuning import IRISH_FOLK_HYBRID
+
+
+def make_optimizer(**settings):
+    bore = TaperedBoreGeometry("seed", [(0, 0.0065), (0.25, 0.0065)])
+    layout = ToneholeLayout([
+        UndercutTonehole(label, position, 0.006, 0.002)
+        for label, position in zip(ACTIVE_HOLE_LABELS, [0.09, 0.12, 0.15, 0.16, 0.19, 0.219])
+    ])
+    config = CMAAlgorithmConfig(**settings)
+    return CMAGeometryOptimizer(
+        SUPPORTED_KEYS["Soprano_D"], IRISH_FOLK_HYBRID, bore, layout, config=config,
+    )
+
+
+def fake_score(vector, notes, *, retune):
+    cost = float(((vector[13] - 0.007) / 0.0001) ** 2)
+    errors = dict.fromkeys(notes, cost)
+    return _CandidateScore(vector.copy(), errors, cost, cost, 0.0, errors, dict.fromkeys(notes), cost)
+
+
+def test_cma_search_is_reproducible_and_obeys_budget(tmp_path, monkeypatch):
+    config = dict(
+        population_size=6, generations=8, max_evaluations=30, random_seed=0,
+        workers=1, local_refinement_passes=1, logbook_directory=tmp_path,
+    )
+    outcomes = []
+    for _ in range(2):
+        optimizer = make_optimizer(**config)
+        monkeypatch.setattr(optimizer._scorer, "_score", fake_score)
+        reports = []
+        result = optimizer.optimize(["Degree_1"], lambda *args: reports.append(args))
+        assert result.evaluations <= config["max_evaluations"]
+        assert result.final_cost <= result.initial_cost
+        assert result.stop_reason == "evaluation_budget"
+        assert result.generations == len(reports)
+        assert result.logbook_path is not None
+        log = json.loads(result.logbook_path.read_text())
+        assert log["algorithm"] == "cma-es"
+        assert log["result"]["evaluations"] == result.evaluations
+        assert len(log["generation_history"]) == result.generations
+        outcomes.append((result.final_cost, result.dna.to_vector(), reports))
+    assert outcomes[0][0] == outcomes[1][0]
+    np.testing.assert_array_equal(outcomes[0][1], outcomes[1][1])
+    assert outcomes[0][2] == outcomes[1][2]
+
+
+def test_budget_of_one_scores_only_seed(monkeypatch):
+    optimizer = make_optimizer(
+        population_size=4, max_evaluations=1, random_seed=3, workers=1,
+        local_refinement_passes=3,
+    )
+    monkeypatch.setattr(optimizer._scorer, "_score", fake_score)
+    result = optimizer.optimize(["Degree_1"])
+    assert result.evaluations == 1
+    assert result.generations == 0
+    assert result.stop_reason == "evaluation_budget"
+    assert result.final_cost == result.initial_cost
+
+
+def test_ask_tell_preserves_samples_and_caches_repaired_duplicates(monkeypatch):
+    optimizer = make_optimizer(
+        population_size=4, generations=1, max_evaluations=2, random_seed=2,
+        workers=1, local_refinement_passes=0,
+    )
+    monkeypatch.setattr(optimizer._scorer, "_score", fake_score)
+    seed = optimizer.codec.from_geometry()
+    indices, units, _ = optimizer._coordinates(seed)
+    diameter = list(indices).index(13)
+    observations = {}
+
+    class Strategy:
+        def __init__(self, x0, sigma, options):
+            self.x0 = np.asarray(x0)
+
+        def stop(self):
+            return {}
+
+        def ask(self):
+            samples = [self.x0.copy() for _ in range(4)]
+            samples[1][diameter] += 2.4
+            samples[2][diameter] += 2.3
+            observations["samples"] = samples
+            return samples
+
+        def tell(self, samples, values):
+            observations["told"] = samples
+            observations["values"] = values
+
+    monkeypatch.setattr("tin_whistle_openwind.cma_optimizer.cma.CMAEvolutionStrategy", Strategy)
+    result = optimizer.optimize(["Degree_1"])
+    assert observations["told"] is observations["samples"]
+    assert observations["samples"][1][diameter] == pytest.approx(
+        seed[13] / units[13] + 2.4
+    )
+    assert observations["values"][1] == observations["values"][2]
+    assert result.evaluations == 2
+    assert result.final_cost < result.initial_cost
+
+
+def test_cma_coordinates_exclude_fixed_genes_and_repair():
+    optimizer = make_optimizer(
+        population_size=4, optimize_bevel=False, bore_radius_variation_fraction=0,
+    )
+    seed = optimizer.codec.from_geometry()
+    indices, units, _ = optimizer._coordinates(seed)
+    assert not set(range(7, 13)) & set(indices)
+    assert not set(range(25, 31)) & set(indices)
+    assert np.all(units[25:31] == 5)
+    candidate = seed.copy()
+    candidate[indices] += 100 * units[indices]
+    repaired = optimizer.codec.repair(candidate)
+    assert repaired[25:31] == pytest.approx(seed[25:31])
+    bore, layout = optimizer.codec.decode(repaired)
+    layout.validate(bore.length_m)
+
+
+@pytest.mark.parametrize("changes", [
+    {"max_evaluations": 0}, {"max_evaluations": True}, {"sigma": 0},
+    {"sigma": float("nan")}, {"population_size": 3},
+])
+def test_invalid_cma_config_is_rejected(changes):
+    with pytest.raises(ValueError):
+        CMAAlgorithmConfig(**changes)
+
+
+def test_cma_openwind_notebook_scenario():
+    pipeline = WhistleDesignPipeline(
+        "Soprano_D", optimize_endhole=True, mouthpiece_name="MouthpieceDN16V4",
+    )
+    started = perf_counter()
+    bore = pipeline.run_stage_1_length_endhole_optimization(starting_bore_radius_m=0.0065)
+    holes = pipeline.run_stage_2_tonehole_optimization(bore)
+    assert pipeline.tonehole_result is not None
+    result = pipeline.run_cma_refinement(
+        pipeline.tonehole_result.bore, holes,
+        CMAAlgorithmConfig(
+            population_size=4, generations=1, max_evaluations=5,
+            random_seed=42, workers=2, local_refinement_passes=0,
+        ),
+    )
+    print(
+        f"CMA OpenWInD: initial={result.initial_cost:.6f}, final={result.final_cost:.6f}, "
+        f"evaluations={result.evaluations}, stop={result.stop_reason}, "
+        f"elapsed={perf_counter() - started:.1f}s"
+    )
+    assert np.isfinite(result.final_cost)
+    assert result.final_cost <= result.initial_cost
+    assert 1 <= result.evaluations <= 5
+    result.layout.validate(result.bore.length_m)

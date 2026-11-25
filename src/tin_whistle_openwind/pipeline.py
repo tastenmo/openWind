@@ -7,11 +7,7 @@ from pathlib import Path
 from typing import Any, Callable, Sequence
 
 from .geometry import PipeGeometry, TaperedBoreGeometry, UndercutTonehole, WhistleGeometryFactory
-from .genetic_optimizer import (
-    GeneticAlgorithmConfig,
-    GeneticOptimizationResult,
-    optimize_geometry_genetically,
-)
+from .cma_optimizer import CMAAlgorithmConfig, CMAGeometryOptimizer, CMAOptimizationResult
 from .keys import SUPPORTED_KEYS, WhistleKeyConfig, inner_radius_m, pipe_length_m, scale_mouthpiece_length_m
 from .optimize_bore import LengthEndholeOptimizationResult, optimize_length_endhole
 from .optimize_toneholes import optimize_toneholes
@@ -74,7 +70,7 @@ class WhistleDesignPipeline:
         self.bore_result: LengthEndholeOptimizationResult | None = None
         self.tonehole_result: ToneholeOptimizationResult | None = None
         self.undercut_result: UndercutOptimizationResult | None = None
-        self.genetic_result: GeneticOptimizationResult | None = None
+        self.cma_result: CMAOptimizationResult | None = None
 
     def run_stage_1_length_endhole_optimization(
         self, starting_bore_radius_m: float | None = None
@@ -97,27 +93,25 @@ class WhistleDesignPipeline:
         )
         return self.tonehole_result.layout
 
-    def run_genetic_refinement(
+    def run_cma_refinement(
         self,
         bore: TaperedBoreGeometry,
         holes: ToneholeLayout,
-        config: GeneticAlgorithmConfig | None = None,
+        config: CMAAlgorithmConfig | None = None,
         notes: Sequence[str] | None = None,
-        progress_callback: Callable[[int, float, float, int], None] | None = None,
-    ) -> GeneticOptimizationResult:
-        """Refine a bore/layout candidate with the opt-in genetic optimizer."""
-        self.genetic_result = optimize_geometry_genetically(
+        progress_callback: Callable[[int, float, int], None] | None = None,
+    ) -> CMAOptimizationResult:
+        """Refine a bore/layout candidate with scalar CMA-ES."""
+        self.cma_result = CMAGeometryOptimizer(
             self.key_config,
+            self.temperament,
             bore,
             holes,
-            self.temperament,
             temperature=self.geometry_factory.temperature,
             mouthpiece=self.mouthpiece,
             config=config,
-            notes=notes,
-            progress_callback=progress_callback,
-        )
-        return self.genetic_result
+        ).optimize(notes=notes, progress_callback=progress_callback)
+        return self.cma_result
 
     def run_stage_3_undercut_optimization(
         self,
@@ -132,15 +126,15 @@ class WhistleDesignPipeline:
         ):
             raise ValueError("Use tonehole_result.bore after Stage 2, not the Stage 1 bore.")
         if (
-            self.genetic_result is not None
-            and holes is self.genetic_result.layout
-            and bore != self.genetic_result.bore
+            self.cma_result is not None
+            and holes is self.cma_result.layout
+            and bore != self.cma_result.bore
         ):
-            raise ValueError("Use genetic_result.bore when finalizing the genetic layout.")
-        genetic_result = self.genetic_result if (
-            self.genetic_result is not None and holes is self.genetic_result.layout
+            raise ValueError("Use cma_result.bore when finalizing the optimized layout.")
+        cma_result = self.cma_result if (
+            self.cma_result is not None and holes is self.cma_result.layout
         ) else None
-        if genetic_result is not None and bevel_deg is None:
+        if cma_result is not None and bevel_deg is None:
             self.undercut_result = UndercutOptimizationResult(holes)
         else:
             self.undercut_result = optimize_undercut(
@@ -156,8 +150,8 @@ class WhistleDesignPipeline:
                 "root_note": self.key_config.root_note,
                 "mouthpiece_name": self.mouthpiece.name,
                 "endhole_optimized": self.optimize_endhole or (
-                    genetic_result is not None
-                    and genetic_result.dna.endhole_radius_m is not None
+                    cma_result is not None
+                    and cma_result.dna.endhole_radius_m is not None
                 ),
             },
         )

@@ -518,6 +518,26 @@ files = [
 ]
 
 [[package]]
+name = "cma"
+version = "4.6.0"
+description = "CMA-ES, Covariance Matrix Adaptation Evolution Strategy for non-linear numerical optimization in Python"
+optional = false
+python-versions = "*"
+groups = ["main"]
+files = [
+    {file = "cma-4.6.0-py3-none-any.whl", hash = "sha256:96c76678756d36b600ce6150caa30a62933fc652b4e22cc987746a2b1561db6a"},
+    {file = "cma-4.6.0.tar.gz", hash = "sha256:0445d917d17d0a67f32564ac3f5abfe31bf52bd94cda5a54826a6f13efa83a18"},
+]
+
+[package.dependencies]
+numpy = "*"
+
+[package.extras]
+constrained-solution-tracking = ["moarchiving"]
+plotting = ["matplotlib"]
+statistical-tests = ["scipy"]
+
+[[package]]
 name = "colorama"
 version = "0.4.6"
 description = "Cross-platform colored terminal text."
@@ -4029,4 +4049,4 @@ files = [
 [metadata]
 lock-version = "2.1"
 python-versions = ">=3.10,<3.15"
-content-hash = "4d5612eae540f538f680cd2f5613998839871859e001bf6dcbed3fc05b45aa7e"
+content-hash = "8681eda5d44c9b8c5959e429cfe6877c1fb4b8706eacb44c2292fbcdaaa19a85"
