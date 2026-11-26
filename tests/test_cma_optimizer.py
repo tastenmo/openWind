@@ -19,6 +19,7 @@ def make_optimizer(**settings):
         UndercutTonehole(label, position, 0.006, 0.002)
         for label, position in zip(ACTIVE_HOLE_LABELS, [0.09, 0.12, 0.15, 0.16, 0.19, 0.219])
     ])
+    settings.setdefault("winner_directory", None)
     config = CMAAlgorithmConfig(**settings)
     return CMAGeometryOptimizer(
         SUPPORTED_KEYS["Soprano_D"], IRISH_FOLK_HYBRID, bore, layout, config=config,
@@ -110,6 +111,109 @@ def test_ask_tell_preserves_samples_and_caches_repaired_duplicates(monkeypatch):
     assert result.final_cost < result.initial_cost
 
 
+def test_archive_warm_start_rescores_and_preserves_seed_baseline(tmp_path, monkeypatch):
+    starts = []
+
+    class Strategy:
+        def __init__(self, x0, sigma, options):
+            self.x0 = np.asarray(x0).copy()
+            starts.append(self.x0.copy())
+
+        def stop(self):
+            return {}
+
+        def ask(self):
+            samples = [self.x0.copy() for _ in range(4)]
+            samples[0][13] += 5
+            return samples
+
+        def tell(self, samples, values):
+            pass
+
+    monkeypatch.setattr("tin_whistle_openwind.cma_optimizer.cma.CMAEvolutionStrategy", Strategy)
+    settings = dict(
+        population_size=4, generations=1, max_evaluations=10,
+        workers=1, local_refinement_passes=0, winner_directory=tmp_path / "winners",
+        logbook_directory=tmp_path / "logs",
+    )
+    first = make_optimizer(**settings)
+    monkeypatch.setattr(first._scorer, "_score", fake_score)
+    result = first.optimize(["Degree_1"])
+    assert result.final_cost < result.initial_cost
+    assert result.winner_archive_path.is_file()
+    assert result.archive_candidates_loaded == 0
+    assert not result.warm_start_used
+
+    second = make_optimizer(**settings)
+    scored = []
+
+    def record_score(vector, notes, *, retune):
+        scored.append(vector.copy())
+        return fake_score(vector, notes, retune=retune)
+
+    monkeypatch.setattr(second._scorer, "_score", record_score)
+    resumed = second.optimize(["Degree_1"])
+    indices, units, _ = second._coordinates(second.codec.from_geometry())
+    np.testing.assert_allclose(starts[1], result.dna.to_vector()[indices] / units[indices])
+    assert any(np.array_equal(vector, result.dna.to_vector()) for vector in scored)
+    assert resumed.archive_candidates_loaded > 0
+    assert resumed.warm_start_used
+    assert resumed.initial_cost == result.initial_cost
+    assert resumed.final_cost <= result.final_cost
+    assert resumed.evaluations <= settings["max_evaluations"]
+    log = json.loads(resumed.logbook_path.read_text())
+    assert log["result"]["warm_start_used"] is True
+    assert log["archive"]["loaded_genomes"]
+    assert log["archive"]["path"] == str(resumed.winner_archive_path)
+
+    different_notes = make_optimizer(**settings)
+    monkeypatch.setattr(different_notes._scorer, "_score", fake_score)
+    incompatible = different_notes.optimize(["Degree_2"])
+    assert incompatible.archive_candidates_loaded == 0
+    assert incompatible.winner_archive_path != result.winner_archive_path
+
+
+def test_archive_winners_are_rescored_before_warm_start(tmp_path, monkeypatch):
+    settings = dict(
+        population_size=4, generations=1, max_evaluations=10, random_seed=2,
+        workers=1, local_refinement_passes=0, winner_directory=tmp_path,
+    )
+    first = make_optimizer(**settings)
+    monkeypatch.setattr(first._scorer, "_score", fake_score)
+    first.optimize(["Degree_1"])
+
+    second = make_optimizer(**settings)
+    seed = second.codec.from_geometry()
+
+    def seed_preferred_score(vector, notes, *, retune):
+        score = fake_score(vector, notes, retune=retune)
+        score.cost = float(np.sum((vector - seed) ** 2))
+        score.fitness = score.cost
+        return score
+
+    monkeypatch.setattr(second._scorer, "_score", seed_preferred_score)
+    result = second.optimize(["Degree_1"])
+    assert result.archive_candidates_loaded > 0
+    assert not result.warm_start_used
+
+
+def test_archive_loading_respects_evaluation_budget(tmp_path, monkeypatch):
+    settings = dict(
+        population_size=4, generations=1, workers=1, random_seed=2,
+        local_refinement_passes=0, winner_directory=tmp_path,
+    )
+    first = make_optimizer(**settings, max_evaluations=10)
+    monkeypatch.setattr(first._scorer, "_score", fake_score)
+    first.optimize(["Degree_1"])
+    second = make_optimizer(**settings, max_evaluations=1)
+    monkeypatch.setattr(second._scorer, "_score", fake_score)
+    result = second.optimize(["Degree_1"])
+    assert result.evaluations == 1
+    assert result.final_cost == result.initial_cost
+    assert result.stop_reason == "evaluation_budget"
+    assert not result.warm_start_used
+
+
 def test_cma_coordinates_exclude_fixed_genes_and_repair():
     optimizer = make_optimizer(
         population_size=4, optimize_bevel=False, bore_radius_variation_fraction=0,
@@ -148,7 +252,7 @@ def test_cma_openwind_notebook_scenario():
         pipeline.tonehole_result.bore, holes,
         CMAAlgorithmConfig(
             population_size=4, generations=1, max_evaluations=5,
-            random_seed=42, workers=2, local_refinement_passes=0,
+            random_seed=42, workers=2, local_refinement_passes=0, winner_directory=None,
         ),
     )
     print(

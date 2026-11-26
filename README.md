@@ -6,8 +6,9 @@ The baseline model uses OpenWind's supported `InstrumentGeometry` and frequency-
 
 ## CMA-ES refinement
 
-The scalar CMA-ES API starts from the repaired Stage 2 geometry and minimizes
-the root-relative pitch cost minus the bounded Q reward. For example:
+The scalar CMA-ES API starts from the repaired Stage 2 geometry or a compatible
+archived winner and minimizes the root-relative pitch cost minus the bounded Q
+reward. For example:
 
 ```python
 from tin_whistle_openwind import CMAAlgorithmConfig, WhistleDesignPipeline
@@ -22,8 +23,9 @@ result = pipeline.run_cma_refinement(
 design = pipeline.run_stage_3_undercut_optimization(result.bore, result.layout)
 ```
 
-The evaluation limit counts unique repaired candidates including the seed and
-local refinement; a generation is not evaluated if it would exceed the limit.
+The evaluation limit counts unique repaired candidates including the seed,
+loaded winners and local refinement; a generation is not evaluated if it would
+exceed the limit.
 `result.stop_reason`, `result.evaluations` and `result.generations` describe the
 actual run. Local refinement is optional and can consume much of the budget.
 Set `workers=1` for serial evaluation and `logbook_directory` to enable CMA-ES
@@ -105,8 +107,8 @@ design = pipeline.run_stage_3_undercut_optimization(result.bore, result.layout)
 CMA-ES varies the pipe length, tonehole positions and diameters, bore radii,
 independent chimney/bevel geometry and optional endhole radius. Dimensional
 genes use 0.1 mm resolution and bevel genes use 5-degree steps. Repaired
-duplicates are cached, and the evaluation budget includes the seed, unique
-CMA-ES candidates and local-refinement candidates.
+duplicates are cached, and the evaluation budget includes the seed, rescored
+archive candidates, unique CMA-ES candidates and local-refinement candidates.
 
 Set `workers=1` in `CMAAlgorithmConfig` for serial execution, or supply a positive
 worker count. `result.evaluations`, `result.generations` and
@@ -116,6 +118,17 @@ CMA stopping, the generation limit and the evaluation budget.
 Set `local_refinement_passes` to a positive integer to probe neighboring 0.1 mm
 or 5-degree gene changes after each CMA generation. Refinement stops if no
 neighbor improves the scalar cost or if the evaluation budget is exhausted.
+
+Completed runs save up to ten distinct best candidates in `data/cma-winners/`.
+Only archives with matching seed geometry, mouthpiece, key, tuning, notes,
+constraints and scoring settings are loaded. Candidates are rescored, subject
+to the evaluation budget, and the best is used as the CMA starting point if it
+beats the repaired seed. `initial_cost` still describes the seed.
+`result.winner_archive_path`, `result.archive_candidates_loaded` and
+`result.warm_start_used` show archive usage. Set `winner_directory=None` to
+disable the archive, or choose another directory. Reproducibility requires the
+same random seed and archive contents. Interrupted runs are not archived;
+existing CMA logbooks are not automatically imported.
 
 Set `logbook_directory` to save each completed run as a JSON file. The CMA
 notebook uses `data/cma-logbook/`; the API default is `None` (disabled). The

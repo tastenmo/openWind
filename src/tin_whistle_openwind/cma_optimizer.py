@@ -23,7 +23,8 @@ from .genetic_optimizer import (
     _initialize_worker,
     _write_run_log,
 )
-from .geometry import DEFAULT_TEMPERATURE, MouthpieceGeometry, TaperedBoreGeometry
+from .genetic_winners import WinnerArchive
+from .geometry import DEFAULT_DATA_DIR, DEFAULT_TEMPERATURE, MouthpieceGeometry, TaperedBoreGeometry
 from .keys import WhistleKeyConfig
 from .optimizer import ROOT_TUNING_TOLERANCE_CENTS, ToneholeLayout
 from .tuning import DEGREE_LABELS, SECOND_REGISTER_FINGERINGS, TuningProfile
@@ -50,6 +51,7 @@ class CMAAlgorithmConfig:
     workers: int | None = None
     local_refinement_passes: int = 3
     logbook_directory: Path | str | None = None
+    winner_directory: Path | str | None = DEFAULT_DATA_DIR / "cma-winners"
 
     def __post_init__(self) -> None:
         if (
@@ -80,7 +82,7 @@ class CMAAlgorithmConfig:
             q_reward_weight=self.q_reward_weight,
             q_reward_scale=self.q_reward_scale,
             workers=self.workers,
-            winner_directory=None,
+            winner_directory=self.winner_directory,
             logbook_directory=self.logbook_directory,
             local_refinement_passes=self.local_refinement_passes,
         )
@@ -110,6 +112,9 @@ class CMAOptimizationResult:
     local_refinement_evaluations: int
     stop_reason: str
     logbook_path: Path | None = None
+    winner_archive_path: Path | None = None
+    archive_candidates_loaded: int = 0
+    warm_start_used: bool = False
 
     @property
     def improved(self) -> bool:
@@ -205,10 +210,32 @@ class CMAGeometryOptimizer:
         seed = self.codec.from_geometry()
         baseline = scorer._evaluate(seed, selected_notes)
         best = baseline
+        archive = None
+        saved = []
+        if self.config.winner_directory is not None:
+            context = scorer._archive_context(selected_notes)
+            context["selection_mode"] = "cma-es"
+            archive = WinnerArchive(Path(self.config.winner_directory), context)
+            saved = archive.load()
+            if any(len(genome) != len(seed) for genome in saved):
+                raise ValueError(f"Invalid genome length in CMA winner archive: {archive.path}")
+
+        loaded = []
+        for genome in saved:
+            candidate = self.codec.repair(np.asarray(genome, dtype=float))
+            key = scorer._individual_key(candidate)
+            if key not in scorer._cache and scorer._evaluations >= self.config.max_evaluations:
+                continue
+            score = scorer._evaluate(candidate, selected_notes)
+            loaded.append(score)
+            if score.cost < best.cost:
+                best = score
+        warm_start_used = best.cost < baseline.cost
+        start = best.vector.copy()
         indices, units, stds = self._coordinates(seed)
         rng = np.random.default_rng(self.config.random_seed)
         strategy = cma.CMAEvolutionStrategy(
-            seed[indices] / units[indices], self.config.sigma,
+            start[indices] / units[indices], self.config.sigma,
             {
                 "popsize": self.config.population_size,
                 "CMA_stds": stds,
@@ -245,7 +272,7 @@ class CMAGeometryOptimizer:
                 candidates = []
                 new_keys = set()
                 for sample in samples:
-                    candidate = seed.copy()
+                    candidate = start.copy()
                     candidate[indices] = sample * units[indices]
                     candidate = self.codec.repair(candidate)
                     candidates.append(candidate)
@@ -277,6 +304,12 @@ class CMAGeometryOptimizer:
                     stop_reason = "evaluation_budget"
                     break
 
+        if archive is not None:
+            archive.merge([
+                (scorer._individual_key(score.vector), (0.0, score.cost))
+                for score in scorer._cache.values()
+            ])
+
         bore, layout = self.codec.decode(best.vector)
         root = best.errors.get("Degree_1")
         result = CMAOptimizationResult(
@@ -292,6 +325,8 @@ class CMAGeometryOptimizer:
             generations=completed, evaluations=scorer._evaluations,
             local_refinement_passes_completed=local_passes,
             local_refinement_evaluations=local_evaluations, stop_reason=stop_reason,
+            winner_archive_path=archive.path if archive is not None else None,
+            archive_candidates_loaded=len(loaded), warm_start_used=warm_start_used,
         )
         if self.config.logbook_directory is not None:
             result_data = asdict(result)
@@ -302,6 +337,11 @@ class CMAGeometryOptimizer:
                 "elapsed_seconds": perf_counter() - started,
                 "config": asdict(self.config), "notes": selected_notes,
                 "seed_genome": seed, "generation_history": history,
+                "archive": {
+                    "path": archive.path if archive is not None else None,
+                    "context": archive.context if archive is not None else None,
+                    "loaded_genomes": [score.vector for score in loaded],
+                },
                 "result": result_data,
             })
         return result
