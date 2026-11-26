@@ -27,7 +27,10 @@ def make_optimizer(**settings):
 
 
 def fake_score(vector, notes, *, retune):
-    cost = float(((vector[13] - 0.007) / 0.0001) ** 2)
+    cost = float(((vector[13] - 0.5) / 0.1) ** 2)
+    bevels = vector[25:31] if len(vector) >= 31 else vector[19:20]
+    if np.any((bevels < 0) | (bevels > 3)):
+        cost += 1e12
     errors = dict.fromkeys(notes, cost)
     return _CandidateScore(vector.copy(), errors, cost, cost, 0.0, errors, dict.fromkeys(notes), cost)
 
@@ -49,6 +52,8 @@ def test_cma_search_is_reproducible_and_obeys_budget(tmp_path, monkeypatch):
         assert result.generations == len(reports)
         assert result.logbook_path is not None
         log = json.loads(result.logbook_path.read_text())
+        assert log["schema_version"] == 2
+        assert log["genome_representation"] == "bounded_radius_seed_centered_normalized"
         assert log["algorithm"] == "cma-es"
         assert log["result"]["evaluations"] == result.evaluations
         assert len(log["generation_history"]) == result.generations
@@ -71,6 +76,79 @@ def test_budget_of_one_scores_only_seed(monkeypatch):
     assert result.final_cost == result.initial_cost
 
 
+def test_real_cma_proposals_keep_radius_genes_bounded(monkeypatch):
+    optimizer = make_optimizer(
+        population_size=8, generations=4, max_evaluations=33, workers=1,
+        local_refinement_passes=0, random_seed=42,
+    )
+    observed = []
+
+    def score(vector, notes, *, retune):
+        observed.append(vector.copy())
+        return fake_score(vector, notes, retune=retune)
+
+    monkeypatch.setattr(optimizer._scorer, "_score", score)
+    optimizer.optimize(["Degree_1"])
+    indices = optimizer.codec.radius_indices()
+    assert len(observed) > 1
+    for candidate in observed:
+        assert np.all((candidate[indices] >= 0) & (candidate[indices] <= 1))
+
+
+def test_cma_tells_strategy_penalized_unrepaired_bore_candidate(monkeypatch):
+    from types import SimpleNamespace
+
+    from tin_whistle_openwind.optimizer import OpenWInDToneholeModel
+
+    optimizer = make_optimizer(
+        population_size=4, generations=1, max_evaluations=5, workers=1,
+        local_refinement_passes=0, optimize_endhole=True, q_reward_weight=0.0,
+    )
+    physical = optimizer.codec.physical_vector(optimizer.codec.from_geometry())
+    physical[7:13] = 0.004
+    physical[12] = 0.0041
+    physical[-1] = 0.003
+    candidate = optimizer.codec.normalized_vector(physical)
+    indices, _, _ = optimizer._coordinates(optimizer.codec.from_geometry())
+    observed = {}
+
+    class Strategy:
+        def __init__(self, x0, sigma, options):
+            self.x0 = np.asarray(x0)
+
+        def stop(self):
+            return {}
+
+        def ask(self):
+            return [candidate[indices], self.x0, self.x0, self.x0]
+
+        def tell(self, samples, values):
+            observed["sample"] = samples[0].copy()
+            observed["cost"] = values[0]
+
+    simulated = []
+
+    def response(self, fingering, target, *, f_min, f_max, n_points):
+        simulated.append(fingering)
+        grid = np.linspace(f_min, f_max, n_points)
+        amplitude = 1 / np.sqrt(1 + (80 * (grid - target) / target) ** 2)
+        return SimpleNamespace(
+            frequencies_hz=grid, impedance=1 / amplitude,
+            admittance=amplitude, peak_frequency_hz=target,
+        )
+
+    monkeypatch.setattr(OpenWInDToneholeModel, "response", response)
+    monkeypatch.setattr("tin_whistle_openwind.cma_optimizer.cma.CMAEvolutionStrategy", Strategy)
+    optimizer.optimize(["Degree_2"])
+
+    assert observed["sample"] == pytest.approx(candidate[indices])
+    assert len(simulated) >= 4
+    score = optimizer._scorer._cache[optimizer._scorer._individual_key(candidate)]
+    assert score.vector == pytest.approx(candidate)
+    assert observed["cost"] == pytest.approx(optimizer.codec.constraint_penalty(candidate))
+    assert observed["cost"] >= 0.5
+
+
 def test_ask_tell_preserves_samples_and_caches_repaired_duplicates(monkeypatch):
     optimizer = make_optimizer(
         population_size=4, generations=1, max_evaluations=2, random_seed=2,
@@ -91,8 +169,8 @@ def test_ask_tell_preserves_samples_and_caches_repaired_duplicates(monkeypatch):
 
         def ask(self):
             samples = [self.x0.copy() for _ in range(4)]
-            samples[1][diameter] += 2.4
-            samples[2][diameter] += 2.3
+            samples[1][diameter] += 0.5
+            samples[2][diameter] += 0.5
             observations["samples"] = samples
             return samples
 
@@ -104,7 +182,7 @@ def test_ask_tell_preserves_samples_and_caches_repaired_duplicates(monkeypatch):
     result = optimizer.optimize(["Degree_1"])
     assert observations["told"] is observations["samples"]
     assert observations["samples"][1][diameter] == pytest.approx(
-        seed[13] / units[13] + 2.4
+        seed[13] / units[13] + 0.5
     )
     assert observations["values"][1] == observations["values"][2]
     assert result.evaluations == 2
@@ -124,7 +202,7 @@ def test_archive_warm_start_rescores_and_preserves_seed_baseline(tmp_path, monke
 
         def ask(self):
             samples = [self.x0.copy() for _ in range(4)]
-            samples[0][13] += 5
+            samples[0][13] += 0.5
             return samples
 
         def tell(self, samples, values):
@@ -154,8 +232,11 @@ def test_archive_warm_start_rescores_and_preserves_seed_baseline(tmp_path, monke
     monkeypatch.setattr(second._scorer, "_score", record_score)
     resumed = second.optimize(["Degree_1"])
     indices, units, _ = second._coordinates(second.codec.from_geometry())
-    np.testing.assert_allclose(starts[1], result.dna.to_vector()[indices] / units[indices])
-    assert any(np.array_equal(vector, result.dna.to_vector()) for vector in scored)
+    np.testing.assert_allclose(
+        starts[1], second.codec.normalized_vector(result.dna.to_vector())[indices]
+    )
+    archived_genome = second.codec.normalized_vector(result.dna.to_vector())
+    assert any(np.allclose(vector, archived_genome, rtol=0.0, atol=1e-12) for vector in scored)
     assert resumed.archive_candidates_loaded > 0
     assert resumed.warm_start_used
     assert resumed.initial_cost == result.initial_cost
@@ -214,7 +295,7 @@ def test_archive_loading_respects_evaluation_budget(tmp_path, monkeypatch):
     assert not result.warm_start_used
 
 
-def test_cma_coordinates_exclude_fixed_genes_and_repair():
+def test_cma_coordinates_are_unbounded_and_dimensionless():
     optimizer = make_optimizer(
         population_size=4, optimize_bevel=False, bore_radius_variation_fraction=0,
     )
@@ -222,13 +303,12 @@ def test_cma_coordinates_exclude_fixed_genes_and_repair():
     indices, units, _ = optimizer._coordinates(seed)
     assert not set(range(7, 13)) & set(indices)
     assert not set(range(25, 31)) & set(indices)
-    assert np.all(units[25:31] == 5)
+    assert np.all(units[25:31] == 1)
     candidate = seed.copy()
     candidate[indices] += 100 * units[indices]
-    repaired = optimizer.codec.repair(candidate)
-    assert repaired[25:31] == pytest.approx(seed[25:31])
-    bore, layout = optimizer.codec.decode(repaired)
-    layout.validate(bore.length_m)
+    encoded = optimizer.codec.repair(candidate)
+    assert encoded == pytest.approx(candidate)
+    assert optimizer.codec.physical_vector(encoded)[13] > 0.1
 
 
 @pytest.mark.parametrize("changes", [

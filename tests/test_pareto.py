@@ -105,7 +105,7 @@ def test_pareto_search_retains_tradeoffs_and_logs(tmp_path, monkeypatch):
     opt = GeneticGeometryOptimizer(SUPPORTED_KEYS["Soprano_D"], IRISH_FOLK_HYBRID, bore, layout, config=config)
 
     def score(vector, notes, *, retune):
-        x = (vector[13] - 0.006) * 10000
+        x = vector[13] * 100
         errors = {"Degree_1": float(x - 1), "Degree_2": float(x + 1)}
         cost = sum(e * e for e in errors.values())
         return _CandidateScore(vector.copy(), errors, cost, cost, 0.0, errors, dict.fromkeys(notes))
@@ -143,7 +143,16 @@ def test_pareto_search_retains_tradeoffs_and_logs(tmp_path, monkeypatch):
     assert all("pareto_front_size" in row for row in log["generation_history"])
     archive = opt._winner_archive(("Degree_1", "Degree_2"))
     assert archive is not None
-    assert set(archive.load()) == {tuple(item.dna.to_vector()) for item in result.pareto_front}
+    expected = {
+        tuple(opt.codec.normalized_vector(item.dna.to_vector()))
+        for item in result.pareto_front
+    }
+    archived = np.asarray(archive.load())
+    assert archived.shape[0] == len(expected)
+    assert all(
+        np.any(np.all(np.isclose(archived, genome, rtol=0.0, atol=1e-12), axis=1))
+        for genome in expected
+    )
 
 
 def test_pareto_local_refinement_keeps_nondominated_tradeoff(monkeypatch):
@@ -194,7 +203,7 @@ def test_pareto_search_warm_starts_scalar_archive(tmp_path, monkeypatch):
     archive.merge([(tuple(genome), (0.0, 0.0))])
     before = archive.path.read_bytes()
     def score(vector, notes, *, retune):
-        x = float((vector[13] - 0.006) * 10000)
+        x = float(vector[13] * 10000)
         errors = {"Degree_1": x - 1, "Degree_2": x + 1}
         cost = sum(e * e for e in errors.values())
         return _CandidateScore(vector.copy(), errors, cost, cost, 0.0, errors, dict.fromkeys(notes))
@@ -204,7 +213,10 @@ def test_pareto_search_warm_starts_scalar_archive(tmp_path, monkeypatch):
         lambda seed, rng, winners: np.repeat(seed[None, :], config.population_size, axis=0),
     )
     result = opt.optimize(notes)
-    assert tuple(genome) in {tuple(item.dna.to_vector()) for item in result.pareto_front}
+    assert any(
+        np.allclose(opt.codec.normalized_vector(item.dna.to_vector()), genome, atol=1e-12)
+        for item in result.pareto_front
+    )
     assert archive.path.read_bytes() == before
     assert result.logbook_path is not None
     log = json.loads(result.logbook_path.read_text())

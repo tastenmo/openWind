@@ -60,56 +60,229 @@ def test_geometry_dna_vector_round_trip():
         GeometryDNA.from_vector(np.zeros(19))
 
 
-def test_codec_repairs_genes_and_decodes_radius_at_moving_holes():
+def test_codec_round_trips_bounded_radius_and_unbounded_other_genes():
     bore, layout = seed_geometry()
     codec = _GeometryGenomeCodec(bore, layout, GeneticAlgorithmConfig())
-    genome = codec.from_geometry()
-    genome[0] = 2.0
-    genome[1:7] = [0.2, 0.1, 0.08, 0.07, 0.06, 0.05]
-    genome[7:13] = 0.02
-    genome[13:19] = 0.02
-    genome[19] = 45.0
+    seed = codec.from_geometry()
+    assert seed == pytest.approx(np.zeros_like(seed))
+    assert codec.physical_dna(seed).pipe_length_m == pytest.approx(bore.length_m)
 
-    repaired = codec.repair(genome)
-    decoded_bore, decoded_holes = codec.decode(repaired)
-    decoded_dna = GeometryDNA.from_vector(repaired)
+    proposal = seed.copy()
+    proposal[0] = 12.0
+    proposal[1:7] = np.arange(6, dtype=float) + 10.0
+    assert codec.repair(proposal) == pytest.approx(proposal)
+    assert codec.physical_vector(proposal)[0] == pytest.approx(
+        codec._physical_seed[0] + proposal[0] * codec.scales[0]
+    )
+    assert codec.physical_vector(proposal)[7:13] == pytest.approx([0.0065] * 6)
+    assert codec.normalized_vector(codec.physical_vector(proposal)) == pytest.approx(proposal)
 
-    assert 0.95 * bore.length_m <= decoded_dna.pipe_length_m <= 1.05 * bore.length_m
-    assert np.all(
-        np.diff(decoded_holes.positions_m)
-        >= np.array([0.018, 0.018, 0.0001, 0.018, 0.018]) - 1e-12
+
+@pytest.mark.parametrize("independent", [False, True])
+def test_radius_gene_mapping_and_seed_initialization(independent):
+    bore, layout = seed_geometry()
+    codec = _GeometryGenomeCodec(
+        bore, layout, GeneticAlgorithmConfig(
+            optimize_endhole=True, independent_hole_geometry=independent,
+        ),
     )
-    assert (
-        decoded_dna.pipe_length_m - decoded_holes.positions_m[-1]
-        >= 0.0301 - 1e-12
+    seed = codec.from_geometry()
+    assert seed[7:13] == pytest.approx([0.0] * 6)
+    assert seed[-1] == pytest.approx(0.0)
+    assert bore.segments[0][1] == 0.0071
+    genome = seed.copy()
+    genome[7:13] = [0, 0.25, 0.5, 0.75, 1, 0]
+    genome[-1] = 0.5
+    physical = codec.physical_vector(genome)
+    assert physical[7:13] == pytest.approx(
+        [0.0065, 0.005875, 0.00525, 0.004625, 0.004, 0.0065]
     )
-    assert np.all((decoded_holes.diameters_m >= 0.005) & (decoded_holes.diameters_m <= 0.008))
-    assert np.allclose(
-        decoded_dna.hole_positions_m / 0.0001,
-        np.round(decoded_dna.hole_positions_m / 0.0001),
+    assert physical[-1] == pytest.approx(0.00475)
+    assert codec.normalized_vector(physical) == pytest.approx(genome)
+    genome[-1] = 1.0
+    assert codec.physical_vector(genome)[-1] == pytest.approx(0.003)
+    for index in (7, 12, len(genome) - 1):
+        for value in (-0.01, 1.01):
+            invalid = genome.copy()
+            invalid[index] = value
+            with pytest.raises(ValueError, match=r"within \[0, 1\]"):
+                codec.repair(invalid)
+
+
+def test_bounded_ga_proposals_and_local_neighbors():
+    bore, layout = seed_geometry()
+    optimizer = GeneticGeometryOptimizer(
+        SUPPORTED_KEYS["Soprano_D"], IRISH_FOLK_HYBRID, bore, layout,
+        config=GeneticAlgorithmConfig(
+            optimize_endhole=True, mutation_rate=1.0, mutation_scale=1.0,
+            winner_directory=None,
+        ),
     )
-    assert np.allclose(
-        decoded_dna.hole_diameters_m / 0.0001,
-        np.round(decoded_dna.hole_diameters_m / 0.0001),
+    rng = np.random.default_rng(42)
+    seed = optimizer.codec.from_geometry()
+    indices = optimizer.codec.radius_indices()
+    candidates = list(optimizer._initial_population(seed, rng))
+    for _ in range(100):
+        candidates.append(optimizer._child(candidates[-1], seed, rng))
+    candidates.extend(optimizer._local_neighbors(seed))
+    for candidate in candidates:
+        assert np.all((candidate[indices] >= 0) & (candidate[indices] <= 1))
+        assert optimizer.codec.repair(candidate) == pytest.approx(candidate)
+
+
+def test_geometry_violations_are_penalized_without_simulation(monkeypatch):
+    bore, layout = seed_geometry()
+    optimizer = GeneticGeometryOptimizer(
+        SUPPORTED_KEYS["Soprano_D"], IRISH_FOLK_HYBRID, bore, layout,
+        config=GeneticAlgorithmConfig(retune_closed_root=False, winner_directory=None),
     )
-    previous_radius = codec._seed_radii_at(
-        decoded_dna.hole_positions_m[:1], decoded_dna.pipe_length_m
-    )[0]
-    for radius in decoded_dna.bore_radii_at_holes_m:
-        assert 0.8 * previous_radius - 1e-12 <= radius <= previous_radius + 1e-12
-        assert radius / 0.0001 == pytest.approx(round(radius / 0.0001))
-        previous_radius = radius
-    assert all(hole.bevel_deg == pytest.approx(30.0) for hole in decoded_holes.holes)
-    bore_positions = np.array([position for position, _ in decoded_bore.segments])
-    bore_radii = np.array([radius for _, radius in decoded_bore.segments])
-    radii_at_holes = np.interp(decoded_holes.positions_m, bore_positions, bore_radii)
-    assert radii_at_holes == pytest.approx(decoded_dna.bore_radii_at_holes_m)
-    assert decoded_bore.segments[0][1] == pytest.approx(bore.segments[0][1])
-    assert decoded_bore.segments[-2][0] == pytest.approx(
-        decoded_dna.pipe_length_m - 0.020
+    genome = optimizer.codec.from_geometry()
+    genome[13] = -10.0
+    monkeypatch.setattr(
+        optimizer, "_cent_errors",
+        lambda *_args: pytest.fail("invalid geometry must not be simulated"),
     )
-    assert decoded_bore.segments[-2][1] == pytest.approx(bore.segments[-2][1])
-    assert decoded_bore.segments[-1][1] == pytest.approx(bore.segments[-1][1])
+
+    score = optimizer._score(genome, ("Degree_1",), retune=False)
+
+    assert score.geometry_penalty > 0
+    assert score.cost == score.geometry_penalty + 1e12
+
+
+def test_soft_geometry_limits_add_penalty_and_still_simulate(monkeypatch):
+    bore, layout = seed_geometry()
+    optimizer = GeneticGeometryOptimizer(
+        SUPPORTED_KEYS["Soprano_D"], IRISH_FOLK_HYBRID, bore, layout,
+        config=GeneticAlgorithmConfig(retune_closed_root=False, winner_directory=None),
+    )
+    genome = optimizer.codec.from_geometry()
+    genome[0] = 1.2
+    evaluated = []
+    monkeypatch.setattr(
+        optimizer, "_cent_errors",
+        lambda vector, notes: (
+            evaluated.append(vector.copy()) or {note: 0.0 for note in notes}
+        ),
+    )
+
+    score = optimizer._score(genome, ("Degree_2",), retune=False)
+
+    assert len(evaluated) == 1
+    assert score.geometry_penalty > 0
+    assert score.pitch_cost == 0
+    assert score.cost == score.geometry_penalty
+
+
+@pytest.mark.parametrize("independent", [False, True])
+@pytest.mark.parametrize(
+    ("radii", "end_radius", "expected"),
+    [
+        ([0.004] * 6, 0.003, 0.0),
+        ([0.0065] * 6, 0.0065, 0.0),
+        ([0.006, 0.005, 0.0051, 0.0048, 0.0048, 0.004], 0.003, 0.5),
+        ([0.006, 0.005, 0.0052, 0.0048, 0.0048, 0.004], 0.003, 1.0),
+        ([0.005, 0.006, 0.005, 0.006, 0.005, 0.005], 0.003, 10.0),
+        ([0.004] * 6, 0.0041, 0.5),
+        ([0.0065, 0.0065, 0.004, 0.004, 0.004, 0.004], 0.003, 0.0),
+    ],
+)
+def test_bore_and_endhole_penalties_apply_exact_ranges_and_widening(
+    independent, radii, end_radius, expected,
+):
+    _, layout = seed_geometry()
+    bore = TaperedBoreGeometry.cylindrical("seed", 0.0065, 0.25)
+    codec = _GeometryGenomeCodec(
+        bore, layout,
+        GeneticAlgorithmConfig(
+            independent_hole_geometry=independent, optimize_endhole=True,
+        ),
+    )
+    physical = codec.physical_vector(codec.from_geometry())
+    physical[7:13] = radii
+    physical[-1] = end_radius
+    genome = codec.normalized_vector(physical)
+
+    assert codec._bore_radius_penalty(codec.physical_dna(genome)) == pytest.approx(
+        expected, abs=1e-12
+    )
+    assert codec.physical_vector(codec.repair(genome)) == pytest.approx(physical)
+
+
+@pytest.mark.parametrize("end_radius", [0.0029, 0.003, 0.0041, 0.0066])
+def test_fixed_endhole_radius_is_included_in_bore_penalty(end_radius):
+    _, layout = seed_geometry()
+    bore = TaperedBoreGeometry(
+        "seed", [(0.0, 0.0065), (0.23, 0.0065), (0.25, end_radius)]
+    )
+    codec = _GeometryGenomeCodec(bore, layout, GeneticAlgorithmConfig())
+    physical = codec.physical_vector(codec.from_geometry())
+    physical[7:13] = 0.004
+    dna = codec.physical_dna(codec.normalized_vector(physical))
+
+    expected = 5 * max(end_radius - 0.004, 0.0) / 0.001
+    assert codec._bore_radius_penalty(dna) == pytest.approx(expected)
+
+
+def test_fixed_inlet_above_range_is_not_penalized_by_itself():
+    bore, layout = seed_geometry()
+    codec = _GeometryGenomeCodec(
+        bore, layout, GeneticAlgorithmConfig(optimize_endhole=True),
+    )
+    physical = codec.physical_vector(codec.from_geometry())
+    physical[7:13] = 0.0065
+    physical[-1] = 0.0065
+
+    assert codec._bore_radius_penalty(
+        codec.physical_dna(codec.normalized_vector(physical))
+    ) == pytest.approx(0.0)
+
+
+@pytest.mark.parametrize("index", range(6))
+def test_each_bore_transition_is_penalized_when_radius_increases(index):
+    _, layout = seed_geometry()
+    bore = TaperedBoreGeometry.cylindrical("seed", 0.005, 0.25)
+    codec = _GeometryGenomeCodec(
+        bore, layout, GeneticAlgorithmConfig(optimize_endhole=True),
+    )
+    physical = codec.physical_vector(codec.from_geometry())
+    physical[7:13] = 0.005
+    physical[7 + index] = 0.0051
+    physical[-1] = 0.003
+
+    assert codec._bore_radius_penalty(
+        codec.physical_dna(codec.normalized_vector(physical))
+    ) == pytest.approx(0.5)
+
+
+def test_bore_widening_is_scored_without_repair(monkeypatch):
+    _, layout = seed_geometry()
+    bore = TaperedBoreGeometry.cylindrical("seed", 0.0065, 0.25)
+    optimizer = GeneticGeometryOptimizer(
+        SUPPORTED_KEYS["Soprano_D"], IRISH_FOLK_HYBRID, bore, layout,
+        config=GeneticAlgorithmConfig(
+            optimize_endhole=True, retune_closed_root=False, winner_directory=None,
+        ),
+    )
+    physical = optimizer.codec.physical_vector(optimizer.codec.from_geometry())
+    physical[7:13] = 0.004
+    physical[12] = 0.0041
+    physical[-1] = 0.003
+    genome = optimizer.codec.normalized_vector(physical)
+    simulated = []
+    monkeypatch.setattr(
+        optimizer, "_cent_errors",
+        lambda vector, notes: (
+            simulated.append(vector.copy()) or {note: 0.0 for note in notes}
+        ),
+    )
+
+    score = optimizer._evaluate(genome, ("Degree_2",))
+
+    assert len(simulated) == 1
+    assert simulated[0] == pytest.approx(genome)
+    assert score.vector == pytest.approx(genome)
+    assert score.geometry_penalty == pytest.approx(0.5)
+    assert score.cost == pytest.approx(0.5)
 
 
 def test_codec_rejects_nonfinite_genes():
@@ -120,26 +293,6 @@ def test_codec_rejects_nonfinite_genes():
 
     with pytest.raises(ValueError, match="finite"):
         codec.repair(genome)
-
-
-@pytest.mark.parametrize(
-    ("proposed_bevel", "expected_bevel"),
-    [
-        (2.4, 0.0), (2.5, 5.0), (2.6, 5.0), (12.4, 10.0),
-        (12.6, 15.0), (30.0, 30.0), (45.0, 30.0),
-    ],
-)
-def test_codec_quantizes_bevels_to_five_degree_steps(proposed_bevel, expected_bevel):
-    bore, layout = seed_geometry()
-    codec = _GeometryGenomeCodec(bore, layout, GeneticAlgorithmConfig())
-    genome = codec.from_geometry()
-    genome[19] = proposed_bevel
-
-    decoded = codec.decode(codec.repair(genome))[1]
-
-    assert [hole.bevel_deg for hole in decoded.holes] == pytest.approx(
-        [expected_bevel] * 6
-    )
 
 
 @pytest.mark.parametrize("independent", [False, True])
@@ -155,7 +308,7 @@ def test_repair_diagnostics_measure_proposals_before_and_after_repair(independen
     seed = optimizer.codec.from_geometry()
     angle_index = 25 if independent else 19
     before_a, before_b = seed.copy(), seed.copy()
-    before_a[angle_index], before_b[angle_index] = 2.4, 4.8
+    before_a[angle_index], before_b[angle_index] = 0.024, 0.048
     samples = [
         (before_a, optimizer.codec.repair(before_a)),
         (before_b, optimizer.codec.repair(before_b)),
@@ -166,12 +319,12 @@ def test_repair_diagnostics_measure_proposals_before_and_after_repair(independen
     assert diagnostic.proposal_count == 2
     assert diagnostic.duplicate_count == 1
     assert diagnostic.gene_names[angle_index] == ("bevel_L1" if independent else "bevel")
-    assert diagnostic.units[angle_index] == "deg"
-    assert diagnostic.before_std[angle_index] == pytest.approx(1.2)
-    assert diagnostic.after_std[angle_index] == pytest.approx(2.5)
-    assert diagnostic.changed_fraction[angle_index] == pytest.approx(1.0)
+    assert diagnostic.units[angle_index] == "normalized"
+    assert diagnostic.before_std[angle_index] == pytest.approx(0.012)
+    assert diagnostic.after_std[angle_index] == pytest.approx(0.012)
+    assert diagnostic.changed_fraction[angle_index] == pytest.approx(0.0)
     assert diagnostic.gene_names[-1] == "endhole_radius"
-    assert diagnostic.units[-1] == "mm"
+    assert diagnostic.units[-1] == "normalized"
 
 
 def test_optimizer_collects_repair_diagnostics_each_generation(monkeypatch):
@@ -246,7 +399,7 @@ def test_recording_repair_does_not_change_child_or_random_stream():
     assert optimizer.codec.repair(before) == pytest.approx(actual)
 
 
-def test_joint_geometry_genes_move_holes_bore_and_endhole_but_not_bevel():
+def test_joint_geometry_genes_decode_to_physical_geometry_without_clipping():
     bore, layout = seed_geometry()
     bore = TaperedBoreGeometry.cylindrical("seed", 0.0071, 0.25)
     layout.holes[1] = replace(layout.holes[1], bevel_deg=3.0)
@@ -254,27 +407,29 @@ def test_joint_geometry_genes_move_holes_bore_and_endhole_but_not_bevel():
         bore, layout, GeneticAlgorithmConfig(optimize_endhole=True, optimize_bevel=False)
     )
     genome = codec.from_geometry()
-    genome[1:7] += 0.0005
-    genome[7:13] *= 0.98
-    genome[13:19] += 0.0005
-    genome[19] = 15.0
-    genome[20] *= 1.2
+    genome[1:7] += 0.2
+    genome[7:13] += 0.1
+    genome[13:19] += 0.2
+    genome[19] = 1.5
+    genome[20] = 0.5
     decoded_bore, decoded_holes = codec.decode(genome)
+    dna = codec.physical_dna(genome)
     assert len(genome) == 21
-    assert decoded_holes.positions_m == pytest.approx(layout.positions_m + 0.0005)
-    assert decoded_holes.diameters_m == pytest.approx(layout.diameters_m + 0.0005)
+    assert decoded_holes.positions_m == pytest.approx(
+        layout.positions_m + codec.scales[1:7] * 0.2
+    )
+    assert decoded_holes.diameters_m == pytest.approx(
+        layout.diameters_m + codec.scales[13:19] * 0.2
+    )
     assert [hole.bevel_deg for hole in decoded_holes.holes] == [0, 3, 0, 0, 0, 0]
-    assert decoded_bore.segments[-2] == pytest.approx((0.23, 0.007))
-    assert decoded_bore.segments[-1] == pytest.approx((0.25, 0.007))
+    assert decoded_bore.segments[-1][1] == pytest.approx(dna.endhole_radius_m)
     positions, radii = np.asarray(decoded_bore.segments).T
     hole_radii = np.interp(decoded_holes.positions_m, positions, radii)
-    assert hole_radii == pytest.approx(np.full(6, 0.007))
-    assert np.all(np.diff(hole_radii) <= 0.0)
-    assert 0.7 * hole_radii[-1] <= decoded_bore.segments[-1][1] <= hole_radii[-1]
-    assert np.all(np.diff(radii) <= 1e-12)
+    assert hole_radii == pytest.approx(dna.bore_radii_at_holes_m)
+    assert codec.constraint_penalty(genome) == pytest.approx(0.0)
 
 
-def test_decoded_bore_never_widens_at_seed_knots_or_terminal_taper():
+def test_decoded_bore_preserves_bounded_bore_and_endhole_genes():
     bore, layout = seed_geometry()
     bore = TaperedBoreGeometry(
         "seed",
@@ -285,42 +440,39 @@ def test_decoded_bore_never_widens_at_seed_knots_or_terminal_taper():
         bore, layout, GeneticAlgorithmConfig(optimize_endhole=True)
     )
     genome = codec.from_geometry()
-    genome[7:13] = [0.007, 0.007, 0.007, 0.007, 0.007, 0.0068]
-    genome[20] = 0.0064
+    genome[7:13] = np.arange(6, dtype=float) / 10
+    genome[20] = 0.4
 
-    repaired = GeometryDNA.from_vector(codec.repair(genome))
+    physical = codec.physical_dna(genome)
     decoded_bore, _ = codec.decode(genome)
     positions, radii = np.asarray(decoded_bore.segments).T
 
-    assert np.all(np.diff(radii) <= 1e-12)
-    assert np.interp(repaired.hole_positions_m, positions, radii) == pytest.approx(
-        repaired.bore_radii_at_holes_m
+    assert np.interp(physical.hole_positions_m, positions, radii) == pytest.approx(
+        physical.bore_radii_at_holes_m
     )
-    assert decoded_bore.segments[-2] == pytest.approx((0.23, 0.0068))
-    assert decoded_bore.segments[-1] == pytest.approx((0.25, 0.0064))
+    assert decoded_bore.segments[-1][1] == pytest.approx(physical.endhole_radius_m)
+    assert physical.endhole_radius_m == pytest.approx(0.0065 - 0.4 * 0.0035)
 
 
-def test_fixed_endhole_remains_fixed_and_does_not_widen():
+def test_fixed_endhole_remains_fixed_while_bore_violations_are_penalized():
     bore, layout = seed_geometry()
     codec = _GeometryGenomeCodec(bore, layout, GeneticAlgorithmConfig())
     genome = codec.from_geometry()
-    genome[7:13] = 0.005
+    genome[7:13] = 0.5
 
     decoded_bore, _ = codec.decode(genome)
-    radii = np.asarray(decoded_bore.segments)[:, 1]
-
-    assert np.all(np.diff(radii) <= 1e-12)
-    assert radii[-1] == pytest.approx(bore.segments[-1][1])
-    assert np.all(radii >= bore.segments[-1][1] - 1e-12)
+    assert decoded_bore.segments[-1][1] == pytest.approx(bore.segments[-1][1])
+    assert codec.constraint_penalty(genome) > 0
 
 
-def test_incompatible_fixed_endhole_fails_instead_of_widening():
+def test_incompatible_fixed_endhole_is_a_penalty_not_a_codec_error():
     bore, layout = seed_geometry()
     bore = TaperedBoreGeometry("seed", [(0.0, 0.0071), (0.25, 0.0072)])
     codec = _GeometryGenomeCodec(bore, layout, GeneticAlgorithmConfig())
 
-    with pytest.raises(ValueError, match="contain no 0.1 mm resolution value"):
-        codec.from_geometry()
+    genome = codec.from_geometry()
+    genome[7:13] = 1.0
+    assert codec.constraint_penalty(genome) > 0
 
 
 def test_generation_populations_replace_duplicate_individuals(monkeypatch):
@@ -396,7 +548,7 @@ def test_both_registers_score_standard_fingerings_at_their_tempered_targets(monk
     assert len(result.cent_errors) == 15
     assert "Fork_Minor7" in result.cent_errors
     assert "Octave_Fork_Minor7" not in result.cent_errors
-    assert result.final_cost == 0
+    assert result.final_cost == pytest.approx(result.final_geometry_penalty)
     targets = generate_key_frequencies(key, IRISH_FOLK_HYBRID)
     fork_targets = [hz for fingering, hz in calls if fingering == "Fork_Minor7"]
     assert fork_targets and all(hz == pytest.approx(targets["Fork_Minor7"]) for hz in fork_targets)
@@ -455,7 +607,8 @@ def test_root_relative_q_scoring_uses_each_register_root(monkeypatch):
         note: values[2] for note, values in test_notes.items()
     }, rel=0.01)
     expected_pitch = 0.6 * (10 * 10**2 + 5**2) / 11 + 0.4 * (10 * 8**2 + 3**2) / 11
-    assert score.cost == pytest.approx(expected_pitch)
+    assert score.pitch_cost == pytest.approx(expected_pitch)
+    assert score.cost == pytest.approx(expected_pitch + score.geometry_penalty)
     assert score.fitness == score.cost
     import tin_whistle_openwind.genetic_optimizer as module
 
@@ -473,14 +626,17 @@ def test_root_relative_q_scoring_uses_each_register_root(monkeypatch):
     rewarded = optimizer._score(seed, list(test_notes), retune=False)
     assert rewarded.pitch_cost == pytest.approx(expected_pitch)
     assert rewarded.q_reward == pytest.approx(0.5, abs=0.005)
-    assert rewarded.cost == pytest.approx(rewarded.pitch_cost - rewarded.q_reward)
+    assert rewarded.cost == pytest.approx(
+        rewarded.pitch_cost - rewarded.q_reward + rewarded.geometry_penalty
+    )
     monkeypatch.setattr(module, "resonance_peak_rows", unresolved_q)
     unresolved = optimizer._score(seed, list(test_notes), retune=False)
     assert unresolved.q_reward == 0
-    assert unresolved.cost == pytest.approx(expected_pitch)
+    assert unresolved.cost == pytest.approx(expected_pitch + unresolved.geometry_penalty)
     monkeypatch.setattr(module, "resonance_peak_rows", original_peaks)
     optimizer.config = replace(optimizer.config, q_reward_weight=1000)
-    assert optimizer._score(seed, list(test_notes), retune=False).cost < 0
+    high_reward = optimizer._score(seed, list(test_notes), retune=False)
+    assert high_reward.cost - high_reward.geometry_penalty < 0
 
 
 def test_normalized_register_costs_handle_different_note_counts():
@@ -702,7 +858,7 @@ def test_crossover_inherits_complete_hole_blocks(independent, endhole):
     if not independent:
         second[19] = 10.0
     if endhole:
-        second[-1] -= 0.0002
+        second[-1] += 0.0002
     original_first, original_second = first.copy(), second.copy()
     optimizer._repair_samples = []
     rng = np.random.default_rng(42)
@@ -722,7 +878,7 @@ def test_crossover_inherits_complete_hole_blocks(independent, endhole):
                 inherited.add(1)
         assert first[0] <= proposal[0] <= second[0]
         if endhole:
-            assert second[-1] <= proposal[-1] <= first[-1]
+            assert first[-1] <= proposal[-1] <= second[-1]
 
     assert inherited == {0, 1}
     assert np.array_equal(first, original_first)
@@ -731,7 +887,7 @@ def test_crossover_inherits_complete_hole_blocks(independent, endhole):
 
 @pytest.mark.parametrize("independent", [False, True])
 @pytest.mark.parametrize("angle", [0.0, 15.0, 30.0])
-def test_bevel_mutation_moves_one_five_degree_step(independent, angle):
+def test_bevel_mutation_is_continuous_in_normalized_coordinates(independent, angle):
     bore, layout = seed_geometry()
     optimizer = GeneticGeometryOptimizer(
         SUPPORTED_KEYS["Soprano_D"], IRISH_FOLK_HYBRID, bore, layout,
@@ -742,17 +898,24 @@ def test_bevel_mutation_moves_one_five_degree_step(independent, angle):
     )
     seed = optimizer.codec.from_geometry()
     bevel_slice = slice(25, 31) if independent else slice(19, 20)
-    seed[bevel_slice] = angle
+    seed[bevel_slice] = angle / optimizer.codec.scales[bevel_slice]
     optimizer._repair_samples = []
     rng = np.random.default_rng(42)
 
     for _ in range(20):
         optimizer._child(seed, seed, rng)
         proposal = optimizer._repair_samples[-1][0]
-        assert np.abs(proposal[bevel_slice] - angle) == pytest.approx(
-            np.full(6 if independent else 1, 5.0)
+        assert np.all(proposal[bevel_slice] != seed[bevel_slice])
+        assert optimizer.codec.repair(proposal)[bevel_slice] == pytest.approx(
+            proposal[bevel_slice]
         )
-        assert np.all((0 <= proposal[bevel_slice]) & (proposal[bevel_slice] <= 30))
+        assert optimizer.codec.physical_dna(proposal).bevel_deg == pytest.approx(
+            optimizer.codec.physical_dna(seed).bevel_deg
+            + np.mean(
+                (proposal[bevel_slice] - seed[bevel_slice])
+                * optimizer.codec.scales[bevel_slice]
+            )
+        )
         assert np.any(proposal[:19] != seed[:19])
 
 
@@ -782,7 +945,7 @@ def test_bevel_mutation_respects_disabled_settings(independent, settings):
         )
 
 
-def test_independent_holes_and_offspring_obey_coupled_constraints():
+def test_independent_holes_and_offspring_keep_unbounded_genes():
     bore, layout = seed_geometry()
     config = GeneticAlgorithmConfig(
         independent_hole_geometry=True, optimize_endhole=True,
@@ -793,21 +956,14 @@ def test_independent_holes_and_offspring_obey_coupled_constraints():
         SUPPORTED_KEYS["Soprano_D"], IRISH_FOLK_HYBRID, bore, layout, config=config,
     )
     codec = optimizer.codec
-    seed = GeometryDNA.from_vector(codec.from_geometry())
-    assert seed.chimney_heights_m == pytest.approx(np.full(6, 0.0009))
-    seed.bore_radii_at_holes_m = np.linspace(0.006, 0.0055, 6)
-    seed.chimney_heights_m = np.linspace(0.0009, 0.0014, 6)
-    seed.hole_bevels_deg = np.arange(1, 7, dtype=float)
-    first = codec.repair(seed.to_vector())
-    _, independent = codec.decode(first)
-    assert [h.chimney_height_m for h in independent.holes] == pytest.approx(seed.chimney_heights_m)
-    assert [h.bevel_deg for h in independent.holes] == pytest.approx([0, 0, 5, 5, 5, 5])
-    extreme = GeometryDNA.from_vector(first)
-    extreme.bore_radii_at_holes_m[:] = 0.001
-    extreme.hole_diameters_m[:] = 0.008
-    extreme.chimney_heights_m[:] = 0.1
-    extreme.hole_bevels_deg[:] = 90
-    second = codec.repair(extreme.to_vector())
+    first = codec.from_geometry()
+    second = first.copy()
+    second[0] = 2.0
+    second[13:19] = 2.0
+    second[19:25] = 2.0
+    second[25:31] = 4.0
+    assert codec.repair(second) == pytest.approx(second)
+    assert codec.constraint_penalty(second) > codec.constraint_penalty(first)
     rng = np.random.default_rng(42)
     population = np.asarray([first, second])
     scores = [
@@ -822,29 +978,16 @@ def test_independent_holes_and_offspring_obey_coupled_constraints():
         optimizer._specialist_child(population, scores, block_costs, rng)
         for _ in range(40)
     ]]:
-        dna = GeometryDNA.from_vector(vector)
-        decoded_bore, decoded_holes = codec.decode(vector)
         assert codec.repair(vector) == pytest.approx(vector, abs=1e-14)
-        assert dna.dimensional_values / 0.0001 == pytest.approx(
-            np.round(dna.dimensional_values / 0.0001)
-        )
-        assert np.all(np.diff(np.asarray(decoded_bore.segments)[:, 1]) <= 1e-12)
-        for hole, radius in zip(decoded_holes.holes, dna.bore_radii_at_holes_m):
-            assert 0.0009 - 1e-12 <= hole.chimney_height_m
-            assert 2 * (radius + hole.chimney_height_m) <= 0.016 + 1e-12
-            assert hole.bevel_side == "bore"
-            assert 0 <= hole.bevel_deg <= 30
-            assert hole.bevel_deg % 5 == pytest.approx(0)
-            assert hole.radius_out_m <= hole.radius_in_m <= radius + 1e-12
-            assert 0.005 - 1e-12 <= 2 * hole.radius_out_m <= 0.008 + 1e-12
+    assert np.any(np.abs(second) > 1)
 
 
-def test_incompatible_fixed_body_envelope_fails_explicitly():
+def test_fixed_body_envelope_violation_is_penalized():
     bore, layout = seed_geometry()
-    with pytest.raises(ValueError, match="outer diameter/minimum wall"):
-        _GeometryGenomeCodec(bore, layout, GeneticAlgorithmConfig(
-            independent_hole_geometry=True, max_outer_diameter_m=0.0159,
-        ))
+    codec = _GeometryGenomeCodec(bore, layout, GeneticAlgorithmConfig(
+        independent_hole_geometry=True, max_outer_diameter_m=0.0159,
+    ))
+    assert codec.constraint_penalty(codec.from_geometry()) > 0
 
 
 def test_root_relative_q_penalizes_missing_resonances(monkeypatch):
@@ -870,7 +1013,8 @@ def test_root_relative_q_penalizes_missing_resonances(monkeypatch):
 
     assert score.relative_errors["Degree_2"] == 1200.0
     assert score.q_factors["Degree_2"] is None
-    assert score.cost == 1200.0**2
+    assert score.pitch_cost == 1200.0**2
+    assert score.cost == pytest.approx(1200.0**2 + score.geometry_penalty)
 
 
 def test_root_relative_q_requires_retuning_disabled():
@@ -926,12 +1070,12 @@ def test_local_refinement_finds_single_gene_improvement(monkeypatch, independent
         ),
     )
     seed = optimizer.codec.from_geometry()
-    target = seed[13] + 0.0002
+    target = seed[13] + 0.04
     seen = []
 
     def score(vector, notes, *, retune):
         seen.append(vector.copy())
-        cost = float(((vector[13] - target) / 0.0001) ** 2)
+        cost = float(((vector[13] - target) / 0.02) ** 2)
         return _CandidateScore(vector.copy(), {"Degree_2": cost}, cost, cost, 0.0)
 
     monkeypatch.setattr(optimizer, "_score", score)
@@ -944,10 +1088,14 @@ def test_local_refinement_finds_single_gene_improvement(monkeypatch, independent
     assert optimizer._evaluations == len(seen) - 1
     assert all(np.array_equal(optimizer.codec.repair(vector), vector) for vector in seen)
     for index in range(len(seed)):
+        if not optimizer.config.optimize_bevel and (
+            25 <= index < 31 if independent else index == 19
+        ):
+            continue
         assert any(abs(vector[index] - seed[index]) > 1e-10 for vector in seen), index
 
 
-def test_local_refinement_respects_fixed_bevel_and_rank(monkeypatch):
+def test_local_refinement_respects_fixed_bevel_and_root_penalty(monkeypatch):
     bore, layout = seed_geometry()
     optimizer = GeneticGeometryOptimizer(
         SUPPORTED_KEYS["Soprano_D"], IRISH_FOLK_HYBRID, bore, layout,
@@ -961,14 +1109,14 @@ def test_local_refinement_respects_fixed_bevel_and_rank(monkeypatch):
 
     def score(vector, notes, *, retune):
         seen.append(vector.copy())
-        # A lower cost must not defeat a candidate with a better root violation.
+        # A finite fitness can improve despite a nonzero root violation.
         return _CandidateScore(vector.copy(), {"Degree_1": 0.0}, -1.0, -1.0, 1.0)
 
     monkeypatch.setattr(optimizer, "_score", score)
     initial = _CandidateScore(seed, {"Degree_1": 0.0}, 0.0, 0.0, 0.0)
     refined, passes = optimizer._refine_local(initial, ("Degree_1",), None)
 
-    assert refined is initial
+    assert refined.cost == -1.0
     assert passes == 1
     assert seen and all(vector[19] == seed[19] for vector in seen)
 
@@ -985,13 +1133,13 @@ def test_local_refinement_integrates_results_archive_and_logbook(tmp_path, monke
         ),
     )
     seed = optimizer.codec.from_geometry()
-    target = seed[13] + 0.0002
+    target = seed[13] + 0.04
 
     def score(vector, notes, *, retune):
-        cost = float(((vector[13] - target) / 0.0001) ** 2)
-        cost += float(np.sum(((vector[:13] - seed[:13]) / 0.0001) ** 2) * 0.001)
-        cost += float(np.sum(((vector[14:19] - seed[14:19]) / 0.0001) ** 2) * 0.001)
-        cost += float((vector[19] / 5.0) ** 2 * 0.001)
+        cost = float(((vector[13] - target) / 0.02) ** 2)
+        cost += float(np.sum((vector[:13] - seed[:13]) ** 2) * 0.001)
+        cost += float(np.sum((vector[14:19] - seed[14:19]) ** 2) * 0.001)
+        cost += float(vector[19] ** 2 * 0.001)
         return _CandidateScore(vector.copy(), {"Degree_2": cost}, cost, cost, 0.0)
 
     monkeypatch.setattr(optimizer, "_score", score)
@@ -1016,7 +1164,14 @@ def test_local_refinement_integrates_results_archive_and_logbook(tmp_path, monke
         assert result.local_refinement_evaluations > 0
         archive = optimizer._winner_archive(("Degree_2",))
         assert archive is not None
-        assert tuple(result.dna.to_vector()) in archive.load()
+        saved = np.asarray(archive.load())
+        assert np.any(np.all(
+            np.isclose(
+                saved, optimizer.codec.normalized_vector(result.dna.to_vector()),
+                rtol=0.0, atol=1e-12,
+            ),
+            axis=1,
+        ))
     else:
         assert result.local_refinement_start_cost is None
         assert result.local_refinement_evaluations == 0
@@ -1036,12 +1191,12 @@ def test_local_refinement_each_generation_affects_breeding_and_progress(tmp_path
         ),
     )
     seed = optimizer.codec.from_geometry()
-    target = seed[13] + 0.0005
+    target = seed[13] + 0.08
     breeding_bests = []
     reports = []
 
     def score(vector, notes, *, retune):
-        cost = float(((vector[13] - target) / 0.0001) ** 2)
+        cost = float(((vector[13] - target) / 0.02) ** 2)
         return _CandidateScore(vector.copy(), {"Degree_2": cost}, cost, cost, 0.0)
 
     def breed(population, scores, blocks, rng):
@@ -1052,7 +1207,7 @@ def test_local_refinement_each_generation_affects_breeding_and_progress(tmp_path
     def replacement(seed, rng, seen):
         for offset in range(1, 100):
             candidate = seed.copy()
-            candidate[1] += offset * 0.0001
+            candidate[1] += offset * 0.01
             key = optimizer._individual_key(candidate)
             if key not in seen:
                 seen.add(key)
@@ -1073,11 +1228,11 @@ def test_local_refinement_each_generation_affects_breeding_and_progress(tmp_path
     payload = json.loads(result.logbook_path.read_text(encoding="utf-8"))
     history = payload["generation_history"]
 
-    assert [row["best_cost"] for row in history] == pytest.approx([16, 9, 4])
-    assert [report[1] for report in reports] == pytest.approx([16, 9, 4])
-    assert [breeding_bests[index * 3][0] for index in range(3)] == pytest.approx([16, 9, 4])
+    assert [row["best_cost"] for row in history] == pytest.approx([9, 4, 1])
+    assert [report[1] for report in reports] == pytest.approx([9, 4, 1])
+    assert [breeding_bests[index * 3][0] for index in range(3)] == pytest.approx([9, 4, 1])
     assert [breeding_bests[index * 3][1] for index in range(3)] == pytest.approx(
-        [seed[13] + step * 0.0001 for step in (1, 2, 3)]
+        [step * 0.02 for step in (1, 2, 3)]
     )
     assert all(row["local_refinement_passes_completed"] == 1 for row in history)
     assert sum(row["local_refinement_evaluations"] for row in history) <= result.local_refinement_evaluations
@@ -1135,7 +1290,10 @@ def test_parallel_and_serial_openwind_results_match():
     assert parallel.local_refinement_passes_completed == serial.local_refinement_passes_completed == 2
     assert parallel.local_refinement_start_cost == pytest.approx(serial.local_refinement_start_cost)
     assert reports[1] == pytest.approx(reports[0])
-    assert parallel.final_cost == pytest.approx(parallel.final_pitch_cost - parallel.final_q_reward)
+    assert parallel.final_cost == pytest.approx(
+        parallel.final_pitch_cost - parallel.final_q_reward
+        + parallel.final_geometry_penalty
+    )
     assert 0 < parallel.final_q_reward < 1
     assert all(hole.bevel_side == "bore" for hole in parallel.layout.holes)
 
@@ -1258,7 +1416,12 @@ def test_winner_archive_reuses_and_rescores_compatible_candidates(tmp_path, monk
     scored.clear()
     second.optimize(["Degree_2"])
     assert captured
-    assert all(tuple(second.codec.repair(np.asarray(candidate))) in scored for candidate in saved)
+    simulatable_saved = [
+        np.asarray(candidate) for candidate in saved
+        if second.codec.is_simulatable(np.asarray(candidate))
+    ]
+    assert simulatable_saved
+    assert all(any(np.allclose(candidate, tested) for tested in scored) for candidate in simulatable_saved)
     assert initial_population[0] == tuple(second.codec.from_geometry())
     assert len(set(initial_population)) == config.population_size
     assert any(candidate in captured for candidate in initial_population[1:])
@@ -1292,10 +1455,16 @@ def test_logbook_records_completed_runs_and_archive_snapshot(tmp_path, monkeypat
     assert result.logbook_path is not None
     assert result.logbook_path.parent == tmp_path / "logbook"
     payload = json.loads(result.logbook_path.read_text(encoding="utf-8"))
-    assert payload["schema_version"] == 1
+    assert payload["schema_version"] == 2
     assert payload["config"]["random_seed"] == 42
     assert payload["archive"]["path"] == str(archive.path)
     assert payload["archive"]["context"] == archive.context
+    assert payload["genome_representation"] == "bounded_radius_seed_centered_normalized"
+    assert archive.context["genome_schema"] == 4
+    assert archive.context["scoring_revision"] == 8
+    assert result.final_cost == pytest.approx(
+        result.final_pitch_cost + result.final_geometry_penalty
+    )
     assert payload["archive"]["saved_genomes_at_start"] == [list(v) for v in saved]
     assert payload["initial_rng_state"]["bit_generator"] == "PCG64"
     assert payload["seed_genome"] == pytest.approx(seed)
@@ -1412,7 +1581,7 @@ def test_genetic_search_is_seeded_and_refines_fitness(monkeypatch):
     bore, layout = seed_geometry()
 
     def fake_cent_errors(self, vector, notes):
-        dna = GeometryDNA.from_vector(self.codec.repair(vector))
+        dna = self.codec.physical_dna(vector)
         return {
             note: 0.0 if note == "Degree_1" else dna.bevel_deg - 8.0
             for note in notes
@@ -1453,7 +1622,7 @@ def test_genetic_search_is_seeded_and_refines_fitness(monkeypatch):
     assert first.final_fitness == pytest.approx(second.final_fitness)
     assert first.dna.to_vector() == pytest.approx(second.dna.to_vector())
     assert first.root_tuning_satisfied is True
-    first.layout.validate(first.bore.length_m)
+    assert all(0 < hole.position_m < first.bore.length_m for hole in first.layout.holes)
 
 
 def test_genetic_search_runs_against_openwind():
@@ -1498,7 +1667,8 @@ def test_length_retuning_allows_an_octave_improvement(monkeypatch, retune, expec
     )
 
     def errors(vector, notes):
-        length, bevel = vector[0], vector[-1]
+        dna = optimizer.codec.physical_dna(vector)
+        length, bevel = dna.pipe_length_m, dna.bevel_deg
         values = {
             "Degree_1": 6000 * (0.25 + 0.0005 * bevel - length),
             "Octave_Degree_1": 16 - 2 * bevel,
@@ -1507,7 +1677,7 @@ def test_length_retuning_allows_an_octave_improvement(monkeypatch, retune, expec
 
     def population(seed, rng):
         candidate = seed.copy()
-        candidate[-1] = 8.0
+        candidate[-1] = 8.0 / optimizer.codec.scales[-1]
         return np.array([seed, candidate, candidate, candidate])
 
     monkeypatch.setattr(optimizer, "_cent_errors", errors)
@@ -1515,14 +1685,15 @@ def test_length_retuning_allows_an_octave_improvement(monkeypatch, retune, expec
     result = optimizer.optimize(["Degree_1", "Octave_Degree_1"])
 
     assert result.initial_cent_errors["Octave_Degree_1"] == 16.0
-    assert result.dna.bevel_deg == expected_bevel
-    assert result.bore.length_m == pytest.approx(0.25 + expected_bevel * 0.0005)
-    assert result.cent_errors["Octave_Degree_1"] == 16 - 2 * expected_bevel
+    expected_bevel = 8.0 if retune else 0.0
+    assert result.dna.bevel_deg == pytest.approx(expected_bevel)
+    assert result.bore.length_m == pytest.approx(0.25 + expected_bevel * 0.0005 if retune else 0.25)
+    assert result.cent_errors["Octave_Degree_1"] == pytest.approx(16 - 2 * expected_bevel)
     assert result.root_tuning_satisfied is True
     assert result.layout.positions_m == pytest.approx(layout.positions_m)
 
 
-def test_unreachable_root_reports_closest_bounded_trial(monkeypatch):
+def test_root_retuning_can_cross_old_length_bounds(monkeypatch):
     bore, layout = seed_geometry()
     optimizer = GeneticGeometryOptimizer(
         SUPPORTED_KEYS["Soprano_D"], IRISH_FOLK_HYBRID, bore, layout,
@@ -1533,10 +1704,12 @@ def test_unreachable_root_reports_closest_bounded_trial(monkeypatch):
     )
     monkeypatch.setattr(
         optimizer, "_cent_errors",
-        lambda vector, notes: {note: 6000 * (0.3 - vector[0]) for note in notes},
+        lambda vector, notes: {
+            note: 6000 * (0.3 - optimizer.codec.physical_dna(vector).pipe_length_m)
+            for note in notes
+        },
     )
     result = optimizer.optimize(["Degree_1"])
-    assert result.bore.length_m == pytest.approx(1.05 * bore.length_m)
-    assert result.root_tuning_satisfied is False
-    assert np.isinf(result.final_fitness)
-    result.layout.validate(result.bore.length_m)
+    assert result.bore.length_m == pytest.approx(0.3)
+    assert result.root_tuning_satisfied is True
+    assert np.isfinite(result.final_fitness)

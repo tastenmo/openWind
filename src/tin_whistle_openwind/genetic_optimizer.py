@@ -54,6 +54,10 @@ MISSING_UPPER_RESONANCE_COST_CENTS = 1200.0
 GEOMETRY_RESOLUTION_M = 1e-4
 BEVEL_RESOLUTION_DEG = 5.0
 ROOT_ERROR_WEIGHT = 10.0
+MIN_BORE_RADIUS_M = 0.004
+MAX_BORE_RADIUS_M = 0.0065
+MIN_ENDHOLE_RADIUS_M = 0.003
+MAX_ENDHOLE_RADIUS_M = 0.0065
 
 
 def _json_value(value: Any) -> Any:
@@ -139,7 +143,7 @@ def normalized_q_rewards(
 
 @dataclass(frozen=True)
 class GeneticAlgorithmConfig:
-    """Controls for the search; bore-radius fraction caps each downward hole step."""
+    """Controls the search; bore-radius fraction scales search variation."""
 
     population_size: int = 20
     generations: int = 10
@@ -241,7 +245,7 @@ class GeneticAlgorithmConfig:
 
 @dataclass
 class GeometryDNA:
-    """Legacy 20/21 genes, or 31/32 genes with independent heights and bevels."""
+    """Physical geometry values in a legacy-compatible 20/21 or 31/32-value layout."""
 
     pipe_length_m: float
     hole_positions_m: np.ndarray
@@ -310,7 +314,7 @@ class GeometryDNA:
 
 @dataclass
 class GeneticRepairDiagnostics:
-    """Variation and repair rates for offspring proposals in one generation."""
+    """Variation statistics for normalized offspring proposals in one generation."""
 
     generation: int
     proposal_count: int
@@ -334,6 +338,7 @@ class ParetoCandidate:
     fitness: float
     pitch_cost: float | None
     q_reward: float
+    geometry_penalty: float
     cent_errors: dict[str, float]
     relative_cent_errors: dict[str, float]
     q_factors: dict[str, float | None]
@@ -363,6 +368,8 @@ class GeneticOptimizationResult:
     final_pitch_cost: float | None = None
     initial_q_reward: float = 0.0
     final_q_reward: float = 0.0
+    initial_geometry_penalty: float = 0.0
+    final_geometry_penalty: float = 0.0
     repair_diagnostics: list[GeneticRepairDiagnostics] = field(default_factory=list)
     logbook_path: Path | None = None
     local_refinement_start_cost: float | None = None
@@ -386,6 +393,7 @@ class GeneticOptimizationResult:
             q_factors=candidate.q_factors, final_cost=candidate.cost,
             final_fitness=candidate.fitness, final_pitch_cost=candidate.pitch_cost,
             final_q_reward=candidate.q_reward,
+            final_geometry_penalty=candidate.geometry_penalty,
             root_tuning_satisfied=None if root is None else abs(root) <= ROOT_TUNING_TOLERANCE_CENTS,
         )
 
@@ -401,10 +409,11 @@ class _CandidateScore:
     q_factors: dict[str, float | None] = field(default_factory=dict)
     pitch_cost: float | None = None
     q_reward: float = 0.0
+    geometry_penalty: float = 0.0
 
     @property
     def rank(self) -> tuple[float, float]:
-        return self.root_violation, self.cost if self.root_violation else self.fitness
+        return self.fitness, self.cost
 
 
 def _note_objective_names(notes: Sequence[str]) -> tuple[str, ...]:
@@ -436,6 +445,7 @@ def _note_objectives(
                 raise ValueError("Pareto objectives require finite pitch errors and positive Q.")
             reward = 0.0 if q is None else weight * q / (q + scale)
             value += register_weight / total * (error ** 2 - reward)
+        value += score.geometry_penalty
         if not np.isfinite(value):
             raise ValueError("Pareto objective must be finite.")
         objectives[name] = float(value)
@@ -472,7 +482,7 @@ def _score_in_worker(
 
 
 class _GeometryGenomeCodec:
-    """Encode geometry with 0.1 mm resolution and cascading bore-radius bounds."""
+    """Map normalized geometry coordinates to physical geometry."""
 
     def __init__(
         self,
@@ -485,6 +495,8 @@ class _GeometryGenomeCodec:
         self.config = config
         self._validate_seed_geometry()
         self.seed_layout.validate(self.seed_bore.length_m)
+        self._physical_seed = self._seed_physical_vector()
+        self.scales = self._gene_scales()
 
     def _validate_seed_geometry(self) -> None:
         points = np.asarray(self.seed_bore.segments, dtype=float)
@@ -505,13 +517,8 @@ class _GeometryGenomeCodec:
             raise ValueError("A six-hole seed layout is required.")
         if tuple(hole.label for hole in self.seed_layout.holes) != ACTIVE_HOLE_LABELS:
             raise ValueError("Seed holes must be labeled and ordered from L1 to R3.")
-        if self.config.independent_hole_geometry:
-            maximum_bore = self.config.max_outer_diameter_m / 2 - self.config.minimum_wall_m
-            fixed_radii = [points[0, 1]]
-            if not self.config.optimize_endhole:
-                fixed_radii.append(points[-1, 1])
-            if max(fixed_radii) > maximum_bore + 1e-12:
-                raise ValueError("Fixed bore exceeds the outer diameter/minimum wall envelope.")
+        if not np.isfinite(self.seed_bore.length_m) or self.seed_bore.length_m <= 0:
+            raise ValueError("The seed bore length must be finite and positive.")
 
     def _resized_seed(self, length_m: float) -> TaperedBoreGeometry:
         return self.seed_bore.with_length(length_m)
@@ -523,193 +530,229 @@ class _GeometryGenomeCodec:
         points = np.asarray(resized.segments, dtype=float)
         return np.interp(positions_m, points[:, 0], points[:, 1])
 
-    def _position_gaps(self) -> np.ndarray:
-        return np.asarray(MIN_ADJACENT_HOLE_SPACINGS_M, dtype=float) + 1e-4
+    def _seed_physical_vector(self) -> np.ndarray:
+        positions = self.seed_layout.positions_m
+        radii = self._seed_radii_at(positions, self.seed_bore.length_m)
+        return GeometryDNA(
+            self.seed_bore.length_m,
+            positions,
+            radii,
+            self.seed_layout.diameters_m,
+            self._seed_bevel(),
+            self.seed_bore.segments[-1][1] if self.config.optimize_endhole else None,
+            chimney_heights_m=np.asarray([
+                hole.chimney_height_m for hole in self.seed_layout.holes
+            ]) if self.config.independent_hole_geometry else None,
+            hole_bevels_deg=np.asarray([
+                hole.bevel_deg for hole in self.seed_layout.holes
+            ]) if self.config.independent_hole_geometry else None,
+        ).to_vector()
 
-    @staticmethod
-    def _grid_units(value_m: float, *, ceil: bool = False, floor: bool = False) -> int:
-        units = value_m / GEOMETRY_RESOLUTION_M
-        if ceil:
-            return int(np.ceil(units - 1e-9))
-        if floor:
-            return int(np.floor(units + 1e-9))
-        return int(np.rint(units))
+    def _gene_scales(self) -> np.ndarray:
+        values = self._physical_seed
+        scales = np.empty_like(values)
+        scales[0] = max(abs(values[0]) * 0.05, 0.001)
+        scales[1:7] = max(abs(values[0]) * 0.015, 0.001)
+        scales[7:13] = np.maximum(np.abs(values[7:13]) * max(
+            self.config.bore_radius_variation_fraction, 0.1
+        ), 1e-4)
+        scales[13:19] = 0.0015
+        if self.config.independent_hole_geometry:
+            scales[19:25] = 0.001
+            scales[25:31] = 10.0
+            if len(values) == 32:
+                scales[31] = max(abs(values[31]) * 0.3, 1e-4)
+        else:
+            scales[19] = 10.0
+            if len(values) == 21:
+                scales[20] = max(abs(values[20]) * 0.3, 1e-4)
+        return scales
 
-    @classmethod
-    def _quantize_bounded(cls, value_m: float, lower_m: float, upper_m: float) -> float:
-        lower_units = cls._grid_units(lower_m, ceil=True)
-        upper_units = cls._grid_units(upper_m, floor=True)
-        if lower_units > upper_units:
-            raise ValueError(
-                "The requested geometric bounds contain no 0.1 mm resolution value."
-            )
-        units = int(np.clip(cls._grid_units(value_m), lower_units, upper_units))
-        return units * GEOMETRY_RESOLUTION_M
-
-    @staticmethod
-    def _quantize_bevel(value_deg: float, maximum_deg: float = MAX_BEVEL_DEG) -> float:
-        maximum_units = int(np.floor(maximum_deg / BEVEL_RESOLUTION_DEG + 1e-12))
-        units = int(np.clip(
-            np.floor(value_deg / BEVEL_RESOLUTION_DEG + 0.5), 0, maximum_units
-        ))
-        return float(units * BEVEL_RESOLUTION_DEG)
-
-    def _minimum_length_for_bottom_hole(self, position_m: float) -> float:
-        terminal_length = (
-            self.seed_bore.length_m - self.seed_bore.segments[-2][0]
-            if len(self.seed_bore.segments) > 2
-            else 0.0
+    def physical_vector(self, genome: np.ndarray) -> np.ndarray:
+        genome = self.repair(genome)
+        physical = self._physical_seed + genome * self.scales
+        physical[7:13] = MAX_BORE_RADIUS_M - genome[7:13] * (
+            MAX_BORE_RADIUS_M - MIN_BORE_RADIUS_M
         )
-        return position_m + max(MIN_BOTTOM_END_DISTANCE_M, terminal_length) + 1e-4
+        if self.config.optimize_endhole:
+            physical[-1] = MAX_ENDHOLE_RADIUS_M - genome[-1] * (
+                MAX_ENDHOLE_RADIUS_M - MIN_ENDHOLE_RADIUS_M
+            )
+        if not np.all(np.isfinite(physical)):
+            raise ValueError("Decoded geometry genes must all be finite.")
+        return physical
+
+    def normalized_vector(self, physical: np.ndarray) -> np.ndarray:
+        physical = np.asarray(physical, dtype=float)
+        if physical.shape != self._physical_seed.shape or not np.all(np.isfinite(physical)):
+            raise ValueError("Physical geometry genes must be finite and match the configured schema.")
+        genome = (physical - self._physical_seed) / self.scales
+        genome[7:13] = (MAX_BORE_RADIUS_M - physical[7:13]) / (
+            MAX_BORE_RADIUS_M - MIN_BORE_RADIUS_M
+        )
+        if self.config.optimize_endhole:
+            genome[-1] = (MAX_ENDHOLE_RADIUS_M - physical[-1]) / (
+                MAX_ENDHOLE_RADIUS_M - MIN_ENDHOLE_RADIUS_M
+            )
+        return self.repair(genome)
+
+    def physical_dna(self, genome: np.ndarray) -> GeometryDNA:
+        return GeometryDNA.from_vector(self.physical_vector(genome))
 
     def repair(self, vector: np.ndarray) -> np.ndarray:
-        if not np.all(np.isfinite(vector)):
-            raise ValueError("Genome genes must all be finite.")
-        dna = GeometryDNA.from_vector(vector)
-        if (dna.chimney_heights_m is not None) != self.config.independent_hole_geometry:
-            raise ValueError("Genome schema does not match independent_hole_geometry.")
-        length_m = self._quantize_bounded(
-            dna.pipe_length_m,
-            0.95 * self.seed_bore.length_m,
-            1.05 * self.seed_bore.length_m,
-        )
+        """Validate genome structure and bounded radius genes without changing them."""
+        vector = np.asarray(vector, dtype=float)
+        if vector.shape != self._physical_seed.shape or not np.all(np.isfinite(vector)):
+            raise ValueError("Genome genes must be finite and match the configured schema.")
+        radius_genes = vector[self.radius_indices()]
+        if np.any((radius_genes < 0.0) | (radius_genes > 1.0)):
+            raise ValueError("Bore and optimized endhole genes must be within [0, 1].")
+        return vector.copy()
 
-        gap_units = np.ceil(
-            self._position_gaps() / GEOMETRY_RESOLUTION_M - 1e-9
-        ).astype(int)
-        offsets = np.r_[0, np.cumsum(gap_units)]
-        first_position_min = self._grid_units(0.018, ceil=True)
-        last_position_max = self._grid_units(
-            length_m - MIN_BOTTOM_END_DISTANCE_M - 1e-4, floor=True
-        )
-        resized_seed = self._resized_seed(length_m)
-        if len(resized_seed.segments) > 2:
-            last_position_max = min(
-                last_position_max,
-                self._grid_units(resized_seed.segments[-2][0] - 1e-4, floor=True),
-            )
-        last_transformed_max = last_position_max - offsets[-1]
-        if last_transformed_max < first_position_min:
-            raise ValueError("Pipe is too short to fit the six-hole spacing constraints.")
-        transformed = np.rint(dna.hole_positions_m / GEOMETRY_RESOLUTION_M) - offsets
-        transformed = np.clip(transformed, first_position_min, last_transformed_max)
-        transformed = np.maximum.accumulate(transformed)
-        positions = (transformed + offsets) * GEOMETRY_RESOLUTION_M
-
-        seed_radii = self._seed_radii_at(positions, length_m)
-        radius_fraction = self.config.bore_radius_variation_fraction
-        radii = np.empty(len(seed_radii), dtype=float)
-        previous_radius = (
-            self._grid_units(
-                min(seed_radii[0], self.seed_bore.segments[0][1]), floor=True
-            )
-            * GEOMETRY_RESOLUTION_M
-        )
-        if self.config.independent_hole_geometry:
-            previous_radius = min(
-                previous_radius,
-                self._grid_units(
-                    self.config.max_outer_diameter_m / 2 - self.config.minimum_wall_m,
-                    floor=True,
-                ) * GEOMETRY_RESOLUTION_M,
-            )
-        fixed_end_radius = (
-            0.0 if self.config.optimize_endhole else self.seed_bore.segments[-1][1]
-        )
-        for index, proposed_radius in enumerate(dna.bore_radii_at_holes_m):
-            radii[index] = self._quantize_bounded(
-                proposed_radius,
-                max(
-                    previous_radius * (1.0 - radius_fraction), fixed_end_radius,
-                    MIN_HOLE_DIAMETER_M / 2 if self.config.independent_hole_geometry else 0,
-                ),
-                previous_radius,
-            )
-            previous_radius = radii[index]
-        diameters = np.asarray(
-            [
-                self._quantize_bounded(
-                    diameter, MIN_HOLE_DIAMETER_M,
-                    min(MAX_HOLE_DIAMETER_M, 2 * radii[index])
-                    if self.config.independent_hole_geometry else MAX_HOLE_DIAMETER_M,
-                )
-                for index, diameter in enumerate(dna.hole_diameters_m)
-            ],
-            dtype=float,
-        )
-        bevel_deg = (
-            self._quantize_bevel(dna.bevel_deg)
-            if self.config.optimize_bevel else self._seed_bevel()
-        )
-        heights = bevels = None
-        if self.config.independent_hole_geometry:
-            if dna.chimney_heights_m is None or dna.hole_bevels_deg is None:
-                raise ValueError("Independent hole genomes require six heights and bevels.")
-            heights = np.asarray([
-                self._quantize_bounded(
-                    height, self.config.minimum_wall_m,
-                    self.config.max_outer_diameter_m / 2 - radius,
-                )
-                for height, radius in zip(dna.chimney_heights_m, radii)
-            ])
-            bevels = np.asarray([
-                hole.bevel_deg if not self.config.optimize_bevel else self._quantize_bevel(
-                    angle,
-                    min(
-                        MAX_BEVEL_DEG,
-                        np.degrees(
-                            np.arctan(max(0.0, radius - diameter / 2) / height)
-                        ),
-                    ),
-                )
-                for hole, angle, radius, diameter, height in zip(
-                    self.seed_layout.holes, dna.hole_bevels_deg, radii, diameters, heights
-                )
-            ])
-            for index, hole in enumerate(self.seed_layout.holes):
-                if not self.config.optimize_bevel and hole.bevel_side == "bore":
-                    inner = diameters[index] / 2 + heights[index] * np.tan(np.radians(bevels[index]))
-                    if inner > radii[index] + 1e-12:
-                        raise ValueError("Fixed bore-side bevel does not fit the local bore.")
-        endhole_radius = None
+    def radius_indices(self) -> np.ndarray:
+        indices = list(range(7, 13))
         if self.config.optimize_endhole:
-            gene = (
-                self.seed_bore.segments[-1][1]
-                if dna.endhole_radius_m is None
-                else dna.endhole_radius_m
-            )
-            endhole_radius = self._quantize_bounded(
-                gene, radii[-1] * 0.70, radii[-1]
-            )
-        repaired = GeometryDNA(
-            length_m, positions, radii, diameters, bevel_deg, endhole_radius,
-            chimney_heights_m=heights, hole_bevels_deg=bevels,
-        ).to_vector()
-        return repaired
+            indices.append(len(self._physical_seed) - 1)
+        return np.asarray(indices, dtype=int)
+
+    def radius_search_scales(self) -> np.ndarray:
+        scales = self.scales[self.radius_indices()].copy()
+        scales[:6] /= MAX_BORE_RADIUS_M - MIN_BORE_RADIUS_M
+        if self.config.optimize_endhole:
+            scales[-1] /= MAX_ENDHOLE_RADIUS_M - MIN_ENDHOLE_RADIUS_M
+        return scales
 
     def _seed_bevel(self) -> float:
         return float(np.mean([hole.bevel_deg for hole in self.seed_layout.holes]))
 
     def from_geometry(self) -> np.ndarray:
-        positions = self.seed_layout.positions_m
-        length_m = self.seed_bore.length_m
-        radii = self._seed_radii_at(positions, length_m)
-        diameters = self.seed_layout.diameters_m
-        bevel = self._seed_bevel()
-        return self.repair(
-            GeometryDNA(
-                length_m, positions, radii, diameters, bevel,
-                chimney_heights_m=np.asarray([
-                    hole.chimney_height_m for hole in self.seed_layout.holes
-                ]) if self.config.independent_hole_geometry else None,
-                hole_bevels_deg=np.asarray([
-                    hole.bevel_deg for hole in self.seed_layout.holes
-                ]) if self.config.independent_hole_geometry else None,
-            ).to_vector()
+        physical = self._physical_seed.copy()
+        physical[7:13] = np.clip(physical[7:13], MIN_BORE_RADIUS_M, MAX_BORE_RADIUS_M)
+        if self.config.optimize_endhole:
+            physical[-1] = np.clip(physical[-1], MIN_ENDHOLE_RADIUS_M, MAX_ENDHOLE_RADIUS_M)
+        return self.normalized_vector(physical)
+
+    def _bore_radius_penalty(self, dna: GeometryDNA) -> float:
+        """Return the cost of downstream radius increases."""
+        radii = np.r_[self.seed_bore.segments[0][1], dna.bore_radii_at_holes_m]
+        end_radius = (
+            dna.endhole_radius_m
+            if dna.endhole_radius_m is not None
+            else self.seed_bore.segments[-1][1]
         )
+        widening = np.maximum(np.diff(np.r_[radii, end_radius]), 0.0)
+        return float(5.0 * np.sum(widening / 0.001))
+
+    def constraint_penalty(self, genome: np.ndarray) -> float:
+        """Return the geometry penalty for design-limit violations."""
+        dna = self.physical_dna(genome)
+        violations: list[tuple[float, float]] = []
+
+        def below(
+            value: float | np.ndarray, lower: float | np.ndarray, scale: float
+        ) -> None:
+            violations.append(
+                (float(np.maximum(0.0, lower - np.asarray(value)).max()), scale)
+            )
+
+        def above(
+            value: float | np.ndarray, upper: float | np.ndarray, scale: float
+        ) -> None:
+            violations.append(
+                (float(np.maximum(0.0, np.asarray(value) - upper).max()), scale)
+            )
+
+        length_scale = max(self.seed_bore.length_m * 0.05, 1e-4)
+        below(dna.pipe_length_m, 0.95 * self.seed_bore.length_m, length_scale)
+        above(dna.pipe_length_m, 1.05 * self.seed_bore.length_m, length_scale)
+        positions = dna.hole_positions_m
+        gaps = np.asarray(MIN_ADJACENT_HOLE_SPACINGS_M, dtype=float)
+        below(positions, 0.0, 0.018)
+        below(positions[0], 0.018, 0.018)
+        below(np.diff(positions), gaps, 0.018)
+        below(dna.pipe_length_m - positions[-1], MIN_BOTTOM_END_DISTANCE_M, 0.03)
+        below(dna.bore_radii_at_holes_m, 0.0, 0.001)
+        below(
+            dna.bore_radii_at_holes_m - dna.hole_diameters_m / 2,
+            0.0,
+            0.001,
+        )
+        below(dna.hole_diameters_m, MIN_HOLE_DIAMETER_M, 0.0015)
+        above(dna.hole_diameters_m, MAX_HOLE_DIAMETER_M, 0.0015)
+
+        if self.config.independent_hole_geometry:
+            below(dna.bore_radii_at_holes_m, MIN_HOLE_DIAMETER_M / 2, 0.001)
+            above(
+                dna.bore_radii_at_holes_m,
+                self.config.max_outer_diameter_m / 2 - self.config.minimum_wall_m,
+                0.001,
+            )
+            below(dna.chimney_heights_m, self.config.minimum_wall_m, 0.001)
+            above(
+                dna.chimney_heights_m,
+                self.config.max_outer_diameter_m / 2 - dna.bore_radii_at_holes_m,
+                0.001,
+            )
+            bevels = (
+                dna.hole_bevels_deg if self.config.optimize_bevel
+                else np.asarray([hole.bevel_deg for hole in self.seed_layout.holes])
+            )
+            if self.config.optimize_bevel:
+                below(bevels, 0.0, MAX_BEVEL_DEG)
+                above(bevels, MAX_BEVEL_DEG, MAX_BEVEL_DEG)
+            for index, (hole, angle) in enumerate(zip(self.seed_layout.holes, bevels)):
+                side = "bore" if self.config.optimize_bevel else hole.bevel_side
+                if side == "bore" and 0.0 <= angle <= MAX_BEVEL_DEG:
+                    inner = (
+                        dna.hole_diameters_m[index] / 2
+                        + dna.chimney_heights_m[index] * np.tan(np.radians(angle))
+                    )
+                    violations.append(
+                        (max(0.0, inner - dna.bore_radii_at_holes_m[index]), 0.001)
+                    )
+        elif self.config.optimize_bevel:
+            below(dna.bevel_deg, 0.0, MAX_BEVEL_DEG)
+            above(dna.bevel_deg, MAX_BEVEL_DEG, MAX_BEVEL_DEG)
+        terminal_length = (
+            self.seed_bore.length_m - self.seed_bore.segments[-2][0]
+            if len(self.seed_bore.segments) > 2 else 0.020
+        )
+        terminal_start = dna.pipe_length_m - terminal_length
+        below(terminal_start - positions[-1], 1e-4, 0.03)
+        penalty = sum((amount / scale) ** 2 for amount, scale in violations)
+        return float(1e6 * penalty + self._bore_radius_penalty(dna))
+
+    def is_simulatable(self, genome: np.ndarray) -> bool:
+        dna = self.physical_dna(genome)
+        terminal_length = (
+            self.seed_bore.length_m - self.seed_bore.segments[-2][0]
+            if len(self.seed_bore.segments) > 2 else 0.020
+        )
+        values = dna.to_vector()
+        if (
+            dna.pipe_length_m <= terminal_length
+            or np.any(dna.hole_positions_m < 0)
+            or np.any(dna.hole_positions_m >= dna.pipe_length_m)
+            or np.any(np.diff(dna.hole_positions_m) <= 0)
+            or dna.hole_positions_m[-1] >= dna.pipe_length_m - terminal_length
+            or np.any(dna.bore_radii_at_holes_m <= 0)
+            or np.any(dna.hole_diameters_m <= 0)
+            or (dna.chimney_heights_m is not None and np.any(dna.chimney_heights_m <= 0))
+            or (dna.endhole_radius_m is not None and dna.endhole_radius_m <= 0)
+            or not np.all(np.isfinite(values))
+        ):
+            return False
+        if self.config.optimize_bevel:
+            bevels = (
+                dna.hole_bevels_deg if dna.hole_bevels_deg is not None
+                else np.asarray([dna.bevel_deg])
+            )
+        else:
+            bevels = np.asarray([hole.bevel_deg for hole in self.seed_layout.holes])
+        return bool(np.all((bevels >= 0) & (bevels <= MAX_BEVEL_DEG)))
 
     def decode(self, vector: np.ndarray) -> tuple[TaperedBoreGeometry, ToneholeLayout]:
-        dna = GeometryDNA.from_vector(self.repair(vector))
+        dna = self.physical_dna(vector)
         seed_profile = self._resized_seed(dna.pipe_length_m)
         seed_points = np.asarray(seed_profile.segments, dtype=float)
         knot_positions = np.unique(
@@ -767,12 +810,11 @@ class _GeometryGenomeCodec:
                 for index, hole in enumerate(self.seed_layout.holes)
             ]
         )
-        holes.validate(dna.pipe_length_m)
         return bore, holes
 
 
 class GeneticGeometryOptimizer:
-    """Search valid bore and tonehole designs with a continuous genetic algorithm."""
+    """Search bore and tonehole designs with continuous genes and geometry penalties."""
 
     def __init__(
         self,
@@ -836,6 +878,7 @@ class GeneticGeometryOptimizer:
     def _relative_q_score(
         self, vector: np.ndarray, notes: Sequence[str]
     ) -> _CandidateScore:
+        penalty = self.codec.constraint_penalty(vector)
         bore, layout = self.codec.decode(vector)
         acoustic_bore: TaperedBoreGeometry | WhistleInstrument = bore
         if self.mouthpiece is not None:
@@ -902,38 +945,29 @@ class GeneticGeometryOptimizer:
             {note: q_factors[note] for note in notes},
             weight=self.config.q_reward_weight, scale=self.config.q_reward_scale,
         ).values()))
-        cost = pitch_cost - q_reward
+        cost = pitch_cost - q_reward + penalty
         if not np.isfinite(cost):
             raise ValueError("Non-finite tuning cost during genetic optimization.")
         return _CandidateScore(
             vector, {note: errors[note] for note in notes}, cost, cost, 0.0,
             relative_errors, {note: q_factors[note] for note in notes},
-            pitch_cost, q_reward,
+            pitch_cost, q_reward, penalty,
         )
 
     def _retune_length(self, vector: np.ndarray) -> tuple[np.ndarray, float]:
-        dna = GeometryDNA.from_vector(vector)
+        dna = self.codec.physical_dna(vector)
         length = dna.pipe_length_m
-        seed_length = self.codec.seed_bore.length_m
-        lower = min(length, max(
-            0.95 * seed_length,
-            self.codec._minimum_length_for_bottom_hole(dna.hole_positions_m[-1]),
-        ))
-        upper = 1.05 * seed_length
-        radius_ratios = dna.bore_radii_at_holes_m / self.codec._seed_radii_at(
-            dna.hole_positions_m, length
-        )
         trials: dict[float, tuple[np.ndarray, float]] = {}
 
         def root_error(trial_length: float) -> float:
             if trial_length not in trials:
                 trial = vector.copy()
-                trial[0] = trial_length
-                trial[7:13] = radius_ratios * self.codec._seed_radii_at(
-                    dna.hole_positions_m, trial_length
+                trial[0] = (trial_length - self.codec._physical_seed[0]) / self.codec.scales[0]
+                error = (
+                    self._cent_errors(trial, ("Degree_1",))["Degree_1"]
+                    if self.codec.is_simulatable(trial)
+                    else float(np.sign(trial_length - length) * MISSING_UPPER_RESONANCE_COST_CENTS)
                 )
-                trial = self.codec.repair(trial)
-                error = self._cent_errors(trial, ("Degree_1",))["Degree_1"]
                 if not np.isfinite(error):
                     raise ValueError("Non-finite closed-root error during length retuning.")
                 trials[trial_length] = (trial, error)
@@ -943,8 +977,12 @@ class GeneticGeometryOptimizer:
         if abs(start_error) <= 1e-3:
             return trials[length]
 
-        endpoints = (upper, lower) if start_error > 0 else (lower, upper)
-        for endpoint in endpoints:
+        step = max(0.05 * length, 0.005)
+        for _ in range(24):
+            endpoint = length + (step if start_error > 0 else -step)
+            if endpoint <= 0:
+                step *= 0.5
+                continue
             error = root_error(endpoint)
             if abs(error) <= 1e-3:
                 return trials[endpoint]
@@ -953,24 +991,44 @@ class GeneticGeometryOptimizer:
                 tuned_length = brentq(root_error, left, right, xtol=1e-8)
                 if abs(root_error(tuned_length)) <= ROOT_TUNING_TOLERANCE_CENTS:
                     return trials[tuned_length]
+            step *= 2.0
         # If the target cannot be bracketed, keep the closest observed trial.
         return min(trials.values(), key=lambda trial: abs(trial[1]))
 
     def _score(
         self, vector: np.ndarray, notes: Sequence[str], *, retune: bool
     ) -> _CandidateScore:
+        penalty = self.codec.constraint_penalty(vector)
+        if not self.codec.is_simulatable(vector):
+            invalid_cost = 1e12 + penalty
+            errors = {note: MISSING_UPPER_RESONANCE_COST_CENTS for note in notes}
+            return _CandidateScore(
+                vector.copy(), errors, invalid_cost, invalid_cost, 0.0,
+                errors.copy(), dict.fromkeys(notes), invalid_cost, 0.0, penalty,
+            )
         if self.config.root_relative_q:
             return self._relative_q_score(vector, notes)
         root_selected = "Degree_1" in notes
         if retune and root_selected:
             vector, root_error = self._retune_length(vector)
+            penalty = self.codec.constraint_penalty(vector)
+            if not self.codec.is_simulatable(vector):
+                invalid_cost = 1e12 + penalty
+                invalid_errors = {
+                    note: MISSING_UPPER_RESONANCE_COST_CENTS for note in notes
+                }
+                return _CandidateScore(
+                    vector, invalid_errors, invalid_cost, invalid_cost, 0.0,
+                    invalid_errors.copy(), dict.fromkeys(notes), invalid_cost, 0.0, penalty,
+                )
             other_notes = tuple(note for note in notes if note != "Degree_1")
             errors = self._cent_errors(vector, other_notes) if other_notes else {}
             errors["Degree_1"] = root_error
             errors = {note: errors[note] for note in notes}
         else:
             errors = self._cent_errors(vector, notes)
-        cost = float(sum(error * error for error in errors.values()))
+        pitch_cost = float(sum(error * error for error in errors.values()))
+        cost = pitch_cost + penalty
         if not np.isfinite(cost):
             raise ValueError("Non-finite tuning cost during genetic optimization.")
         violation = (
@@ -978,19 +1036,25 @@ class GeneticGeometryOptimizer:
             if root_selected else 0.0
         )
         if self.config.retune_closed_root:
-            fitness = float("inf") if violation else cost
-            return _CandidateScore(vector, errors, cost, fitness, violation)
+            fitness = cost + 1e6 * violation ** 2
+            return _CandidateScore(
+                vector, errors, cost, fitness, violation,
+                pitch_cost=pitch_cost, geometry_penalty=penalty,
+            )
         fitness = cost + 1e6 * violation ** 2
-        return _CandidateScore(vector, errors, cost, fitness, 0.0)
+        return _CandidateScore(
+            vector, errors, cost, fitness, 0.0,
+            pitch_cost=pitch_cost, geometry_penalty=penalty,
+        )
 
     def _evaluate(self, vector: np.ndarray, notes: Sequence[str]) -> _CandidateScore:
-        repaired = self.codec.repair(vector)
-        key = tuple(float(value) for value in repaired)
+        candidate = self.codec.repair(vector)
+        key = tuple(float(value) for value in candidate)
         cached = self._cache.get(key)
         if cached is not None:
             return cached
         result = self._score(
-            repaired, notes, retune=self.config.retune_closed_root
+            candidate, notes, retune=self.config.retune_closed_root
         )
         self._cache[key] = result
         self._evaluations += 1
@@ -1007,11 +1071,11 @@ class GeneticGeometryOptimizer:
         keys = []
         uncached: dict[tuple[float, ...], np.ndarray] = {}
         for candidate in population:
-            repaired = self.codec.repair(candidate)
-            key = self._individual_key(repaired)
+            candidate = self.codec.repair(candidate)
+            key = self._individual_key(candidate)
             keys.append(key)
             if key not in self._cache:
-                uncached[key] = repaired
+                uncached[key] = candidate
         results = list(executor.map(
             _score_in_worker, ((candidate, notes) for candidate in uncached.values())
         ))
@@ -1030,46 +1094,15 @@ class GeneticGeometryOptimizer:
         return min(workers, self.config.population_size, limit)
 
     def _mutation_scales(self, vector: np.ndarray) -> np.ndarray:
-        dna = GeometryDNA.from_vector(vector)
-        length_scale = self.config.mutation_scale
-        seed_radii = self.codec._seed_radii_at(
-            dna.hole_positions_m, dna.pipe_length_m
-        )
-        radius_range = (
-            2.0
-            * seed_radii
-            * self.config.bore_radius_variation_fraction
-        )
-        scales = np.r_[
-            dna.pipe_length_m * 0.01 * length_scale,
-            np.full(6, dna.pipe_length_m * 0.015 * length_scale),
-            radius_range * length_scale,
-            np.full(
-                6,
-                (MAX_HOLE_DIAMETER_M - MIN_HOLE_DIAMETER_M) * length_scale,
-            ),
-        ]
-        if dna.chimney_heights_m is not None:
-            spans = np.maximum(
-                0.0,
-                self.config.max_outer_diameter_m / 2
-                - dna.bore_radii_at_holes_m - self.config.minimum_wall_m,
-            )
-            scales = np.r_[
-                scales, spans * length_scale,
-                np.full(
-                    6,
-                    MAX_BEVEL_DEG * length_scale if self.config.optimize_bevel else 0.0,
-                ),
-            ]
-        else:
-            scales = np.r_[
-                scales,
-                MAX_BEVEL_DEG * length_scale if self.config.optimize_bevel else 0.0,
-            ]
-        if dna.endhole_radius_m is not None:
-            span = 2.0 * self.codec.seed_bore.segments[-1][1] * self.config.bore_radius_variation_fraction
-            scales = np.r_[scales, span * length_scale]
+        scales = np.full(len(vector), self.config.mutation_scale)
+        scales[self.codec.radius_indices()] *= self.codec.radius_search_scales()
+        if self.config.bore_radius_variation_fraction == 0:
+            scales[7:13] = 0.0
+            if self.config.optimize_endhole:
+                scales[-1] = 0.0
+        if not self.config.optimize_bevel:
+            bevel = slice(25, 31) if self.config.independent_hole_geometry else slice(19, 20)
+            scales[bevel] = 0.0
         return scales
 
     def _initial_population(
@@ -1092,8 +1125,9 @@ class GeneticGeometryOptimizer:
 
     def _archive_context(self, notes: tuple[str, ...]) -> dict[str, Any]:
         context: dict[str, Any] = {
-            "scoring_revision": 4,
-            "genome_schema": 2 if self.config.independent_hole_geometry else 1,
+            "scoring_revision": 8,
+            "genome_schema": 4 if self.config.independent_hole_geometry else 3,
+            "genome_representation": "bounded_radius_seed_centered_normalized",
             "key": asdict(self.key_config),
             "tuning": asdict(self.tuning),
             "bore": asdict(self.codec.seed_bore),
@@ -1103,10 +1137,13 @@ class GeneticGeometryOptimizer:
             "notes": notes,
             "geometry_and_scoring": {
                 "bore_radius_variation_fraction": self.config.bore_radius_variation_fraction,
+                "geometry_penalty_weight": 1e6,
+                "bore_widening_penalty_per_mm": 5.0,
+                "bore_radius_range_m": [MIN_BORE_RADIUS_M, MAX_BORE_RADIUS_M],
+                "endhole_radius_range_m": [MIN_ENDHOLE_RADIUS_M, MAX_ENDHOLE_RADIUS_M],
                 "optimize_endhole": self.config.optimize_endhole,
                 "optimize_bevel": self.config.optimize_bevel,
                 "max_bevel_deg": MAX_BEVEL_DEG,
-                "bevel_resolution_deg": BEVEL_RESOLUTION_DEG,
                 "retune_closed_root": self.config.retune_closed_root,
                 "include_second_register": self.config.include_second_register,
                 "root_relative_q": self.config.root_relative_q,
@@ -1137,21 +1174,34 @@ class GeneticGeometryOptimizer:
         rng: np.random.Generator,
         seen: set[tuple[float, ...]],
     ) -> np.ndarray:
-        scales = np.maximum(
-            self._mutation_scales(seed) * 4.0,
-            2.0 * GEOMETRY_RESOLUTION_M,
-        )
+        scales = np.full(len(seed), 0.2)
+        scales[self.codec.radius_indices()] *= self.codec.radius_search_scales()
+        if self.config.bore_radius_variation_fraction == 0:
+            scales[7:13] = 0.0
+            if self.config.optimize_endhole:
+                scales[-1] = 0.0
+        if not self.config.optimize_bevel:
+            bevel = slice(25, 31) if self.config.independent_hole_geometry else slice(19, 20)
+            scales[bevel] = 0.0
         for _ in range(1000):
-            candidate = self.codec.repair(
-                seed + rng.normal(size=seed.shape) * scales
-            )
+            candidate = self._bounded_random_step(seed, scales, rng)
             key = self._individual_key(candidate)
             if key not in seen:
                 seen.add(key)
                 return candidate
         raise RuntimeError(
-            "Unable to generate a unique individual at 0.1 mm resolution."
+            "Unable to generate a unique normalized individual."
         )
+
+    def _bounded_random_step(
+        self, vector: np.ndarray, scales: np.ndarray, rng: np.random.Generator
+    ) -> np.ndarray:
+        self.codec.repair(vector)
+        candidate = vector + rng.normal(size=vector.shape) * scales
+        for index in self.codec.radius_indices():
+            while not 0.0 <= candidate[index] <= 1.0:
+                candidate[index] = vector[index] + rng.normal() * scales[index]
+        return self.codec.repair(candidate)
 
     @staticmethod
     def _tournament(
@@ -1232,10 +1282,12 @@ class GeneticGeometryOptimizer:
         second: np.ndarray,
         rng: np.random.Generator,
     ) -> np.ndarray:
+        self.codec.repair(first)
+        self.codec.repair(second)
         child = first.copy()
         if rng.random() < self.config.crossover_rate:
             alpha = rng.random(size=first.shape)
-            child = alpha * first + (1.0 - alpha) * second
+            child = first + alpha * (second - first)
             inherit_first = rng.random(size=6) < 0.5
             offsets = [1, 7, 13]
             if self.config.independent_hole_geometry:
@@ -1243,36 +1295,12 @@ class GeneticGeometryOptimizer:
             for offset in offsets:
                 block = slice(offset, offset + 6)
                 child[block] = np.where(inherit_first, first[block], second[block])
-        bevel_slice = (
-            slice(25, 31) if self.config.independent_hole_geometry else slice(19, 20)
-        )
         mutation_mask = rng.random(size=child.shape) < self.config.mutation_rate
-        bevel_mask = mutation_mask[bevel_slice].copy()
-        mutation_mask[bevel_slice] = False
         scales = self._mutation_scales(child)
-        child[mutation_mask] += (
-            rng.normal(size=np.count_nonzero(mutation_mask))
-            * scales[mutation_mask]
-        )
-        if self.config.optimize_bevel and self.config.mutation_scale > 0:
-            angles = child[bevel_slice].copy()
-            selected = np.asarray([
-                self.codec._quantize_bevel(angle) for angle in angles[bevel_mask]
-            ])
-            steps = rng.choice(
-                [-BEVEL_RESOLUTION_DEG, BEVEL_RESOLUTION_DEG], size=len(selected)
-            )
-            proposed = selected + steps
-            # Reflect endpoint steps so mutation does not round back to the same angle.
-            angles[bevel_mask] = np.where(
-                (proposed < 0) | (proposed > MAX_BEVEL_DEG),
-                selected - steps,
-                proposed,
-            )
-            child[bevel_slice] = angles
-        repaired = self.codec.repair(child)
+        mutated = self._bounded_random_step(child, scales * mutation_mask, rng)
+        repaired = self.codec.repair(mutated)
         if self._repair_samples is not None:
-            self._repair_samples.append((child.copy(), repaired.copy()))
+            self._repair_samples.append((mutated.copy(), repaired.copy()))
         return repaired
 
     def _summarize_repair(
@@ -1285,29 +1313,28 @@ class GeneticGeometryOptimizer:
             + [f"bore_radius_{label}" for label in ACTIVE_HOLE_LABELS]
             + [f"diameter_{label}" for label in ACTIVE_HOLE_LABELS]
         )
-        units = ["mm"] * len(names)
-        dna = GeometryDNA.from_vector(seed)
+        units = ["normalized"] * len(names)
+        dna = self.codec.physical_dna(seed)
         if dna.chimney_heights_m is not None:
             names += [f"chimney_{label}" for label in ACTIVE_HOLE_LABELS]
             names += [f"bevel_{label}" for label in ACTIVE_HOLE_LABELS]
-            units += ["mm"] * 6 + ["deg"] * 6
+            units += ["normalized"] * 12
         else:
             names.append("bevel")
-            units.append("deg")
+            units.append("normalized")
         if dna.endhole_radius_m is not None:
             names.append("endhole_radius")
-            units.append("mm")
+            units.append("normalized")
         before = np.asarray([sample[0] for sample in samples])
         after = np.asarray([sample[1] for sample in samples])
-        scale = np.asarray([1000.0 if unit == "mm" else 1.0 for unit in units])
         return GeneticRepairDiagnostics(
             generation=generation,
             proposal_count=len(samples),
             duplicate_count=duplicate_count,
             gene_names=tuple(names),
             units=tuple(units),
-            before_std=np.std(before, axis=0) * scale,
-            after_std=np.std(after, axis=0) * scale,
+            before_std=np.std(before, axis=0),
+            after_std=np.std(after, axis=0),
             changed_fraction=np.mean(np.abs(before - after) > 1e-12, axis=0),
         )
 
@@ -1320,10 +1347,22 @@ class GeneticGeometryOptimizer:
             )
             if is_bevel and not self.config.optimize_bevel:
                 continue
-            step = BEVEL_RESOLUTION_DEG if is_bevel else GEOMETRY_RESOLUTION_M
+            if (
+                7 <= index < 13
+                and self.config.bore_radius_variation_fraction == 0
+            ):
+                continue
+            if (
+                self.config.optimize_endhole and index == len(vector) - 1
+                and self.config.bore_radius_variation_fraction == 0
+            ):
+                continue
+            step = 0.1 if is_bevel else 0.02
             for direction in (-1, 1):
                 proposal = vector.copy()
                 proposal[index] += direction * step
+                if index in self.codec.radius_indices() and not 0.0 <= proposal[index] <= 1.0:
+                    continue
                 repaired = self.codec.repair(proposal)
                 key = self._individual_key(repaired)
                 if key != self._individual_key(vector):
@@ -1363,7 +1402,10 @@ class GeneticGeometryOptimizer:
         self, scores: Sequence[_CandidateScore], notes: tuple[str, ...],
     ) -> list[_CandidateScore]:
         unique = {self._individual_key(score.vector): score for score in scores}
-        candidates = list(unique.values())
+        candidates = [
+            score for score in unique.values()
+            if self.codec.is_simulatable(score.vector)
+        ]
         if not candidates:
             return []
         values = self._objective_matrix(candidates, notes)
@@ -1382,7 +1424,7 @@ class GeneticGeometryOptimizer:
     ) -> ParetoCandidate:
         bore, layout = self.codec.decode(score.vector)
         return ParetoCandidate(
-            dna=GeometryDNA.from_vector(score.vector),
+            dna=self.codec.physical_dna(score.vector),
             bore=bore,
             layout=layout,
             objectives=_note_objectives(
@@ -1392,6 +1434,7 @@ class GeneticGeometryOptimizer:
             fitness=score.fitness,
             pitch_cost=score.pitch_cost,
             q_reward=score.q_reward,
+            geometry_penalty=score.geometry_penalty,
             cent_errors=score.errors,
             relative_cent_errors=score.relative_errors,
             q_factors=score.q_factors,
@@ -1659,7 +1702,7 @@ class GeneticGeometryOptimizer:
         result = GeneticOptimizationResult(
             bore=bore,
             layout=layout,
-            dna=GeometryDNA.from_vector(best_vector),
+            dna=self.codec.physical_dna(best_vector),
             cent_errors=best.errors,
             initial_cost=baseline.cost,
             final_cost=best.cost,
@@ -1677,6 +1720,8 @@ class GeneticGeometryOptimizer:
             final_pitch_cost=best.pitch_cost,
             initial_q_reward=baseline.q_reward,
             final_q_reward=best.q_reward,
+            initial_geometry_penalty=baseline.geometry_penalty,
+            final_geometry_penalty=best.geometry_penalty,
             repair_diagnostics=repair_diagnostics,
             local_refinement_start_cost=local_start_cost,
             local_refinement_passes_completed=local_passes,
@@ -1692,7 +1737,8 @@ class GeneticGeometryOptimizer:
             result.logbook_path = _write_run_log(
                 Path(self.config.logbook_directory),
                 {
-                    "schema_version": 1,
+                    "schema_version": 2,
+                    "genome_representation": "bounded_radius_seed_centered_normalized",
                     "started_at_utc": started_at.isoformat(),
                     "elapsed_seconds": perf_counter() - started,
                     "config": asdict(self.config),

@@ -14,8 +14,6 @@ import cma
 import numpy as np
 
 from .genetic_optimizer import (
-    BEVEL_RESOLUTION_DEG,
-    GEOMETRY_RESOLUTION_M,
     GeneticAlgorithmConfig,
     GeneticGeometryOptimizer,
     GeometryDNA,
@@ -32,7 +30,7 @@ from .tuning import DEGREE_LABELS, SECOND_REGISTER_FINGERINGS, TuningProfile
 
 @dataclass(frozen=True)
 class CMAAlgorithmConfig:
-    """Controls for the scalar CMA-ES and optional grid-based local refinement."""
+    """Controls scalar CMA-ES and optional normalized-coordinate local refinement."""
 
     population_size: int = 20
     generations: int = 100
@@ -99,6 +97,8 @@ class CMAOptimizationResult:
     final_pitch_cost: float | None
     initial_q_reward: float
     final_q_reward: float
+    initial_geometry_penalty: float
+    final_geometry_penalty: float
     initial_cent_errors: dict[str, float]
     cent_errors: dict[str, float]
     initial_relative_cent_errors: dict[str, float]
@@ -122,7 +122,7 @@ class CMAOptimizationResult:
 
 
 class CMAGeometryOptimizer:
-    """Minimize the root-relative pitch/Q cost on repaired geometry."""
+    """Minimize root-relative pitch/Q cost over normalized, penalized geometry."""
 
     def __init__(
         self,
@@ -145,14 +145,14 @@ class CMAGeometryOptimizer:
         active = np.ones(len(seed), dtype=bool)
         if self.config.bore_radius_variation_fraction == 0:
             active[7:13] = False
+            if self.config.optimize_endhole:
+                active[-1] = False
         bevel = slice(25, 31) if self.config.independent_hole_geometry else slice(19, 20)
         if not self.config.optimize_bevel:
             active[bevel] = False
-        units = np.full(len(seed), GEOMETRY_RESOLUTION_M)
-        units[bevel] = BEVEL_RESOLUTION_DEG
-        stds = np.full(len(seed), 5.0)
-        stds[0:7] = 10.0
-        stds[bevel] = 1.0
+        units = np.ones(len(seed))
+        stds = np.ones(len(seed))
+        stds[self.codec.radius_indices()] = self.codec.radius_search_scales()
         return np.flatnonzero(active), units, stds[active]
 
     def _refine(
@@ -233,13 +233,16 @@ class CMAGeometryOptimizer:
         warm_start_used = best.cost < baseline.cost
         start = best.vector.copy()
         indices, units, stds = self._coordinates(seed)
+        bounded = np.isin(indices, self.codec.radius_indices())
+        lower = np.where(bounded, 0.0, -np.inf)
+        upper = np.where(bounded, 1.0, np.inf)
         rng = np.random.default_rng(self.config.random_seed)
         strategy = cma.CMAEvolutionStrategy(
-            start[indices] / units[indices], self.config.sigma,
+            start[indices], self.config.sigma,
             {
                 "popsize": self.config.population_size,
                 "CMA_stds": stds,
-                "integer_variables": list(range(len(indices))),
+                "bounds": [lower, upper],
                 "randn": lambda *shape: rng.standard_normal(shape),
                 "seed": np.nan,
                 "verbose": -9,
@@ -273,7 +276,7 @@ class CMAGeometryOptimizer:
                 new_keys = set()
                 for sample in samples:
                     candidate = start.copy()
-                    candidate[indices] = sample * units[indices]
+                    candidate[indices] = sample
                     candidate = self.codec.repair(candidate)
                     candidates.append(candidate)
                     key = scorer._individual_key(candidate)
@@ -313,10 +316,12 @@ class CMAGeometryOptimizer:
         bore, layout = self.codec.decode(best.vector)
         root = best.errors.get("Degree_1")
         result = CMAOptimizationResult(
-            bore=bore, layout=layout, dna=GeometryDNA.from_vector(best.vector),
+            bore=bore, layout=layout, dna=self.codec.physical_dna(best.vector),
             initial_cost=baseline.cost, final_cost=best.cost,
             initial_pitch_cost=baseline.pitch_cost, final_pitch_cost=best.pitch_cost,
             initial_q_reward=baseline.q_reward, final_q_reward=best.q_reward,
+            initial_geometry_penalty=baseline.geometry_penalty,
+            final_geometry_penalty=best.geometry_penalty,
             initial_cent_errors=baseline.errors, cent_errors=best.errors,
             initial_relative_cent_errors=baseline.relative_errors,
             relative_cent_errors=best.relative_errors,
@@ -332,7 +337,8 @@ class CMAGeometryOptimizer:
             result_data = asdict(result)
             del result_data["logbook_path"]
             result.logbook_path = _write_run_log(Path(self.config.logbook_directory), {
-                "schema_version": 1, "algorithm": "cma-es",
+                "schema_version": 2, "algorithm": "cma-es",
+                "genome_representation": "bounded_radius_seed_centered_normalized",
                 "started_at_utc": started_at.isoformat(),
                 "elapsed_seconds": perf_counter() - started,
                 "config": asdict(self.config), "notes": selected_notes,
