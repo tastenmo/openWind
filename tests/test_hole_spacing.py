@@ -10,6 +10,7 @@ from tin_whistle_openwind.optimizer import (
     ToneholeLayout,
     ToneholeOptimizer,
 )
+from tin_whistle_openwind.pipeline import WhistleDesignPipeline
 from tin_whistle_openwind.tuning import IRISH_FOLK_HYBRID
 
 
@@ -63,6 +64,47 @@ def test_solver_constraints_allow_short_hand_gap(monkeypatch):
     monkeypatch.setattr("tin_whistle_openwind.optimizer.minimize", minimize)
     result = optimizer.optimize(layout.positions_m, layout.diameters_m)
     assert result.layout.positions_m == pytest.approx(layout.positions_m)
+
+
+def test_pipeline_stage_two_fits_requested_chimney_height(monkeypatch):
+    pipeline = WhistleDesignPipeline("Soprano_D")
+    bore = TaperedBoreGeometry.cylindrical("test", 0.0065, 0.25)
+    observed_heights = []
+
+    def objective(self, vector, notes):
+        observed_heights.append([hole.chimney_height_m for hole in self._layout(vector).holes])
+        return 0.0
+
+    monkeypatch.setattr(ToneholeOptimizer, "objective", objective)
+    monkeypatch.setattr(ToneholeOptimizer, "_cent_error", lambda self, model, note: 0.0)
+    monkeypatch.setattr(
+        "tin_whistle_openwind.optimizer.minimize",
+        lambda fun, x0, **kwargs: OptimizeResult(x=x0, fun=fun(x0), success=True, jac=None),
+    )
+    layout = pipeline.run_stage_2_tonehole_optimization(bore, chimney_height_m=0.0022)
+    assert observed_heights
+    for heights in observed_heights:
+        assert heights == pytest.approx([0.0022] * 6)
+    assert [hole.chimney_height_m for hole in layout.holes] == pytest.approx([0.0022] * 6)
+
+
+def test_stage_two_default_chimney_height_is_unchanged():
+    optimizer = ToneholeOptimizer(
+        SUPPORTED_KEYS["Soprano_D"], IRISH_FOLK_HYBRID,
+        TaperedBoreGeometry.cylindrical("test", 0.0065, 0.25),
+    )
+    layout = optimizer._layout(layout_with_positions([0.1, 0.12, 0.14, 0.15, 0.17, 0.19]).to_vector())
+    assert [hole.chimney_height_m for hole in layout.holes] == pytest.approx([0.003] * 6)
+
+
+@pytest.mark.parametrize("height", [0.0, -0.001, np.nan, np.inf])
+def test_stage_two_rejects_invalid_chimney_height(height):
+    with pytest.raises(ValueError, match="Chimney height must be finite and positive"):
+        ToneholeOptimizer(
+            SUPPORTED_KEYS["Soprano_D"], IRISH_FOLK_HYBRID,
+            TaperedBoreGeometry.cylindrical("test", 0.0065, 0.25),
+            chimney_height_m=height,
+        )
 
 
 def test_inverse_uses_only_ordering_for_hand_gap(monkeypatch):

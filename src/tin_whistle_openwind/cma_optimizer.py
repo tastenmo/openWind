@@ -40,8 +40,8 @@ class CMAAlgorithmConfig:
     bore_radius_variation_fraction: float = 0.20
     include_second_register: bool = True
     optimize_endhole: bool = True
-    optimize_bevel: bool = True
-    independent_hole_geometry: bool = True
+    optimize_bevel: bool | None = None
+    independent_hole_geometry: bool | None = None
     max_outer_diameter_m: float = 0.018
     minimum_wall_m: float = 0.0009
     q_reward_weight: float = 1.0
@@ -147,9 +147,6 @@ class CMAGeometryOptimizer:
             active[7:13] = False
             if self.config.optimize_endhole:
                 active[-1] = False
-        bevel = slice(25, 31) if self.config.independent_hole_geometry else slice(19, 20)
-        if not self.config.optimize_bevel:
-            active[bevel] = False
         units = np.ones(len(seed))
         stds = np.ones(len(seed))
         stds[self.codec.radius_indices()] = self.codec.radius_search_scales()
@@ -232,6 +229,7 @@ class CMAGeometryOptimizer:
                 best = score
         warm_start_used = best.cost < baseline.cost
         start = best.vector.copy()
+        start_cost = best.cost
         indices, units, stds = self._coordinates(seed)
         bounded = np.isin(indices, self.codec.radius_indices())
         lower = np.where(bounded, 0.0, -np.inf)
@@ -271,15 +269,20 @@ class CMAGeometryOptimizer:
                 if stops:
                     stop_reason = "cma_stop: " + ", ".join(sorted(stops))
                     break
+                if self.config.logbook_directory is not None:
+                    sigma_used = float(strategy.sigma)
+                    coordinate_stds = np.asarray(strategy.stds, dtype=float).copy()
                 samples = strategy.ask()
                 candidates = []
                 new_keys = set()
+                candidate_keys = []
                 for sample in samples:
                     candidate = start.copy()
                     candidate[indices] = sample
                     candidate = self.codec.repair(candidate)
                     candidates.append(candidate)
                     key = scorer._individual_key(candidate)
+                    candidate_keys.append(key)
                     if key not in scorer._cache:
                         new_keys.add(key)
                 if scorer._evaluations + len(new_keys) > self.config.max_evaluations:
@@ -292,15 +295,30 @@ class CMAGeometryOptimizer:
                 local_passes += passes
                 local_evaluations += evaluations
                 completed = generation
-                history.append({
+                row = {
                     "generation": generation, "best_cost": best.cost,
                     "unique_candidates_scored": scorer._evaluations,
                     "local_refinement_passes_completed": passes,
                     "local_refinement_evaluations": evaluations,
-                    "duplicate_candidates": len(candidates) - len({
-                        scorer._individual_key(candidate) for candidate in candidates
-                    }),
-                })
+                    "duplicate_candidates": len(candidates) - len(set(candidate_keys)),
+                }
+                if self.config.logbook_directory is not None:
+                    costs = np.asarray([score.cost for score in scores], dtype=float)
+                    row.update({
+                        "sigma_used": sigma_used,
+                        "sigma_next": float(strategy.sigma),
+                        "coordinate_std_min": float(np.min(coordinate_stds)),
+                        "coordinate_std_median": float(np.median(coordinate_stds)),
+                        "coordinate_std_max": float(np.max(coordinate_stds)),
+                        "population_cost_min": float(np.min(costs)),
+                        "population_cost_median": float(np.median(costs)),
+                        "population_cost_max": float(np.max(costs)),
+                        "new_unique_candidates": len(new_keys),
+                        "previously_cached_candidates": sum(
+                            key not in new_keys for key in candidate_keys
+                        ),
+                    })
+                history.append(row)
                 if progress_callback is not None:
                     progress_callback(generation, best.cost, scorer._evaluations)
                 if scorer._evaluations >= self.config.max_evaluations:
@@ -337,12 +355,13 @@ class CMAGeometryOptimizer:
             result_data = asdict(result)
             del result_data["logbook_path"]
             result.logbook_path = _write_run_log(Path(self.config.logbook_directory), {
-                "schema_version": 2, "algorithm": "cma-es",
+                "schema_version": 3, "algorithm": "cma-es",
                 "genome_representation": "bounded_radius_seed_centered_normalized",
                 "started_at_utc": started_at.isoformat(),
                 "elapsed_seconds": perf_counter() - started,
                 "config": asdict(self.config), "notes": selected_notes,
                 "seed_genome": seed, "generation_history": history,
+                "search_start_cost": start_cost,
                 "archive": {
                     "path": archive.path if archive is not None else None,
                     "context": archive.context if archive is not None else None,

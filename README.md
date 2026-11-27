@@ -23,6 +23,10 @@ result = pipeline.run_cma_refinement(
 design = pipeline.run_stage_3_undercut_optimization(result.bore, result.layout)
 ```
 
+Stage 2 uses 3 mm chimney heights by default. To fit a seed with a different
+height, pass `chimney_height_m=0.0022` to `run_stage_2_tonehole_optimization`;
+CMA can subsequently vary the individual chimney heights.
+
 The evaluation limit counts unique normalized candidates including the seed,
 loaded winners and local refinement; a generation is not evaluated if it would
 exceed the limit.
@@ -92,6 +96,14 @@ and geometry-limit violations add quadratic penalties. Candidates that cannot
 be represented as a valid physical simulation are penalized without being passed
 to OpenWind:
 
+Both searches independently optimize each tonehole's inner radius, outer radius,
+and chimney height. Inner-radius genes span 2.5–4 mm; seed inner radii outside
+that range initialize at the nearest endpoint without changing the input layout.
+The outer radius remains a soft-constrained coordinate (2.5–4 mm design range),
+and either side of the hole may be wider. Bevel angle and side are derived from
+the two radii and chimney height, with no 30° limit. The old `optimize_bevel` and
+`independent_hole_geometry` options are deprecated and ignored.
+
 ```python
 from tin_whistle_openwind import CMAAlgorithmConfig, WhistleDesignPipeline
 
@@ -113,11 +125,10 @@ result = pipeline.run_cma_refinement(
 design = pipeline.run_stage_3_undercut_optimization(result.bore, result.layout)
 ```
 
-CMA-ES varies the pipe length, tonehole positions and diameters, bore radii,
-independent chimney/bevel geometry and optional endhole radius. Each dimension
-is scaled around the seed geometry, so search and mutation parameters are
-dimensionless. Constraint violations, including bore and endhole limits, are
-penalized instead of clipped. Duplicate genomes are cached, and the evaluation
+CMA-ES varies the pipe length, tonehole positions and radii, bore radii,
+chimney heights and optional endhole radius. Search and mutation coordinates
+are dimensionless. Bore, inner tonehole and optimized endhole genes are bounded;
+other design limits are penalized rather than clipped. Duplicate genomes are cached, and the evaluation
 budget includes the seed, rescored archive candidates, unique CMA-ES candidates
 and local-refinement candidates.
 
@@ -141,7 +152,21 @@ disable the archive, or choose another directory. Reproducibility requires the
 same random seed and archive contents. Interrupted runs are not archived;
 existing CMA logbooks are not automatically imported.
 
+Optimized `GeometryDNA` exposes `hole_inner_radii_m` and `hole_outer_radii_m`.
+Use `GeometryDNA.from_radius_vector(dna.to_vector())` to decode its physical
+vector; the older `from_vector` method remains available for legacy bevel vectors.
+Radius-based winners use a new archive context and do not load old bevel genomes.
+
 Set `logbook_directory` to save each completed run as a JSON file. The CMA
 notebook uses `data/cma-logbook/`; the API default is `None` (disabled). The
 returned `result.logbook_path` identifies the log. GA winners and GA Pareto
 archives are not used by CMA-ES.
+Each generation records the global CMA step size used and proposed for the next
+generation (`sigma_used`, `sigma_next`), and minimum/median/maximum coordinate
+standard deviations in normalized search coordinates. These are distribution
+statistics before bounds transformation, not measured physical displacements.
+The log also records population minimum/median/maximum costs, `search_start_cost`,
+and exact-genome counts: `duplicate_candidates` counts repeats within a
+generation, `previously_cached_candidates` counts proposals already scored before
+that generation, and `new_unique_candidates` counts newly evaluated genomes.
+The first two counts can overlap; near-identical genomes are not duplicates.

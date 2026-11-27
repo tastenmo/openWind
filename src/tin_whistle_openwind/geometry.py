@@ -12,7 +12,6 @@ from openwind import ImpedanceComputation, Player
 
 DEFAULT_DATA_DIR = Path(__file__).resolve().parents[2] / "data"
 DEFAULT_TEMPERATURE = 20.0
-MAX_BEVEL_DEG = 30.0
 
 
 @dataclass
@@ -194,10 +193,11 @@ class TaperedBoreGeometry:
 
 @dataclass
 class UndercutTonehole:
-    """Conical chimney; diameter is at the unbeveled end, angle is 0-30 degrees.
+    """Conical chimney; diameter is at the unbeveled end.
 
     Legacy ``outer`` bevels flare toward the finger. A ``bore`` bevel keeps
     the finger opening fixed and flares inward over the full chimney height.
+    Explicit inner and outer radii take precedence over the legacy bevel fields.
     """
 
     label: str
@@ -206,6 +206,8 @@ class UndercutTonehole:
     chimney_height_m: float
     bevel_deg: float = 0.0
     bevel_side: Literal["outer", "bore"] = "outer"
+    inner_radius_m: float | None = None
+    outer_radius_m: float | None = None
 
     def __post_init__(self) -> None:
         if self.bevel_side not in ("outer", "bore"):
@@ -215,20 +217,50 @@ class UndercutTonehole:
             or not np.isfinite(self.chimney_height_m) or self.chimney_height_m <= 0
         ):
             raise ValueError("Tonehole diameter and chimney height must be finite and positive.")
-        if not 0.0 <= self.bevel_deg <= MAX_BEVEL_DEG:
+        if (self.inner_radius_m is None) != (self.outer_radius_m is None):
+            raise ValueError("Both tonehole radii must be supplied together.")
+        if self.inner_radius_m is not None and self.outer_radius_m is not None:
+            if not all(np.isfinite(value) and value > 0 for value in (
+                self.inner_radius_m, self.outer_radius_m,
+            )):
+                raise ValueError("Tonehole radii must be finite and positive.")
+            self.diameter_m = 2 * min(self.inner_radius_m, self.outer_radius_m)
+            self.bevel_side = "bore" if self.inner_radius_m > self.outer_radius_m else "outer"
+            self.bevel_deg = float(np.degrees(np.arctan2(
+                abs(self.inner_radius_m - self.outer_radius_m), self.chimney_height_m,
+            )))
+        elif not np.isfinite(self.bevel_deg) or not 0.0 <= self.bevel_deg < 90.0:
             raise ValueError(
-                f"bevel_deg must be within [0, {MAX_BEVEL_DEG:g}], got {self.bevel_deg}."
+                f"bevel_deg must be finite and within [0, 90), got {self.bevel_deg}."
             )
+
+    @classmethod
+    def from_radii(
+        cls, label: str, position_m: float, radius_in_m: float,
+        radius_out_m: float, chimney_height_m: float,
+    ) -> "UndercutTonehole":
+        if not all(np.isfinite(value) and value > 0 for value in (
+            radius_in_m, radius_out_m, chimney_height_m,
+        )):
+            raise ValueError("Tonehole radii and chimney height must be finite and positive.")
+        return cls(
+            label, position_m, 2 * min(radius_in_m, radius_out_m), chimney_height_m,
+            inner_radius_m=radius_in_m, outer_radius_m=radius_out_m,
+        )
 
     @property
     def radius_in_m(self) -> float:
         """Chimney radius at the bore wall (OpenWInD's ``radius``)."""
+        if self.inner_radius_m is not None:
+            return self.inner_radius_m
         flare = self.chimney_height_m * np.tan(np.radians(self.bevel_deg))
         return self.diameter_m / 2.0 + (flare if self.bevel_side == "bore" else 0.0)
 
     @property
     def radius_out_m(self) -> float:
         """Chimney radius at the finger side (OpenWInD's ``radius_out``)."""
+        if self.outer_radius_m is not None:
+            return self.outer_radius_m
         flare = self.chimney_height_m * np.tan(np.radians(self.bevel_deg))
         return self.diameter_m / 2.0 + (flare if self.bevel_side == "outer" else 0.0)
 

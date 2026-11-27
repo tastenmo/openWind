@@ -86,7 +86,7 @@ class WinnerArchive:
             if (
                 not isinstance(genome, list)
                 or len(genome) not in (
-                    (31, 32) if self.context.get("genome_schema") in (2, 4) else (20, 21)
+                    (31, 32) if self.context.get("genome_schema") in (2, 4, 6) else (20, 21)
                 )
                 or not isinstance(rank, list)
                 or len(rank) != 2
@@ -156,7 +156,7 @@ class WinnerArchive:
             if (
                 not expected or len(objectives) != expected
                 or len(genome) not in (
-                    (31, 32) if self.context.get("genome_schema") in (2, 4) else (20, 21)
+                    (31, 32) if self.context.get("genome_schema") in (2, 4, 6) else (20, 21)
                 )
                 or len(rank) != 2
                 or not all(math.isfinite(value) for value in (*genome, *rank, *objectives))

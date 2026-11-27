@@ -8,6 +8,7 @@ from .geometry import MouthpieceGeometry, TaperedBoreGeometry, WhistleInstrument
 from .keys import WhistleKeyConfig
 from .optimizer import (
     ACTIVE_HOLE_LABELS,
+    DEFAULT_CHIMNEY_HEIGHT_M,
     MIN_ADJACENT_HOLE_SPACINGS_M,
     REFERENCE_HOLE_DIAMETERS_M,
     ToneholeOptimizationResult,
@@ -23,6 +24,7 @@ def optimize_toneholes(
     initial_positions_m: Sequence[float] | None = None,
     initial_diameters_m: Sequence[float] | None = None,
     mouthpiece: MouthpieceGeometry | None = None,
+    chimney_height_m: float = DEFAULT_CHIMNEY_HEIGHT_M,
 ) -> ToneholeOptimizationResult:
     """Fit holes and pipe length, including the calibrated mouthpiece.
 
@@ -51,6 +53,8 @@ def optimize_toneholes(
         ]
     if initial_diameters_m is None:
         initial_diameters_m = REFERENCE_HOLE_DIAMETERS_M
-    return ToneholeOptimizer(key_config, tuning, bore, mouthpiece=mouthpiece).optimize(
+    return ToneholeOptimizer(
+        key_config, tuning, bore, mouthpiece=mouthpiece, chimney_height_m=chimney_height_m
+    ).optimize(
         initial_positions_m, initial_diameters_m
     )

@@ -12,7 +12,7 @@ from .keys import SUPPORTED_KEYS, WhistleKeyConfig, inner_radius_m, pipe_length_
 from .optimize_bore import LengthEndholeOptimizationResult, optimize_length_endhole
 from .optimize_toneholes import optimize_toneholes
 from .optimize_undercut import UndercutOptimizationResult, optimize_undercut
-from .optimizer import ToneholeLayout, ToneholeOptimizationResult
+from .optimizer import DEFAULT_CHIMNEY_HEIGHT_M, ToneholeLayout, ToneholeOptimizationResult
 from .tuning import IRISH_FOLK_HYBRID, TuningProfile
 
 
@@ -83,13 +83,16 @@ class WhistleDesignPipeline:
         )
         return self.bore_result.bore
 
-    def run_stage_2_tonehole_optimization(self, bore: TaperedBoreGeometry) -> ToneholeLayout:
+    def run_stage_2_tonehole_optimization(
+        self, bore: TaperedBoreGeometry, *, chimney_height_m: float = DEFAULT_CHIMNEY_HEIGHT_M
+    ) -> ToneholeLayout:
         """Fit holes and length; the final bore is stored in ``tonehole_result.bore``."""
         self.tonehole_result = optimize_toneholes(
             self.key_config,
             bore,
             self.temperament,
             mouthpiece=self.mouthpiece,
+            chimney_height_m=chimney_height_m,
         )
         return self.tonehole_result.layout
 

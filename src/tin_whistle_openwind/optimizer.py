@@ -36,6 +36,7 @@ GEOMETRY_TOLERANCE_M = 1e-9
 ROOT_TUNING_TOLERANCE_CENTS = 0.1
 ACTIVE_HOLE_LABELS: tuple[str, ...] = ("L1", "L2", "L3", "R1", "R2", "R3")
 REFERENCE_HOLE_DIAMETERS_M: tuple[float, ...] = (0.0055, 0.0065, 0.0060, 0.0050, 0.0080, 0.0080)
+DEFAULT_CHIMNEY_HEIGHT_M = 0.003
 
 
 @dataclass
@@ -324,12 +325,16 @@ class ToneholeOptimizer:
         bore: TaperedBoreGeometry | WhistleInstrument | list[list[float]],
         temperature: float = 20.0,
         mouthpiece: MouthpieceGeometry | None = None,
+        chimney_height_m: float = DEFAULT_CHIMNEY_HEIGHT_M,
     ) -> None:
+        if not np.isfinite(chimney_height_m) or chimney_height_m <= 0:
+            raise ValueError("Chimney height must be finite and positive.")
         self.key_config = key_config
         self.tuning = tuning
         self.bore = bore
         self.temperature = temperature
         self.mouthpiece = mouthpiece
+        self.chimney_height_m = chimney_height_m
         self.pipe_length_m = (
             bore.length_m if isinstance(bore, TaperedBoreGeometry)
             else key_config.approx_length_mm / 1000.0
@@ -370,7 +375,9 @@ class ToneholeOptimizer:
 
     def _layout(self, vector: np.ndarray) -> ToneholeLayout:
         holes = [
-            UndercutTonehole(ACTIVE_HOLE_LABELS[i], vector[i], vector[i + 6], 0.003)
+            UndercutTonehole(
+                ACTIVE_HOLE_LABELS[i], vector[i], vector[i + 6], self.chimney_height_m
+            )
             for i in range(len(ACTIVE_HOLE_LABELS))
         ]
         return ToneholeLayout(holes)

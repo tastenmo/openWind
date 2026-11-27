@@ -7,6 +7,7 @@ import sys
 import json
 import tempfile
 import uuid
+import warnings
 from concurrent.futures import ProcessPoolExecutor
 from contextlib import ExitStack
 from dataclasses import asdict, dataclass, field, replace
@@ -22,7 +23,6 @@ from scipy.signal import find_peaks
 from .geometry import (
     DEFAULT_TEMPERATURE,
     DEFAULT_DATA_DIR,
-    MAX_BEVEL_DEG,
     MouthpieceGeometry,
     TaperedBoreGeometry,
     UndercutTonehole,
@@ -52,7 +52,6 @@ from .tuning import (
 
 MISSING_UPPER_RESONANCE_COST_CENTS = 1200.0
 GEOMETRY_RESOLUTION_M = 1e-4
-BEVEL_RESOLUTION_DEG = 5.0
 ROOT_ERROR_WEIGHT = 10.0
 MIN_BORE_RADIUS_M = 0.004
 MAX_BORE_RADIUS_M = 0.0065
@@ -156,8 +155,8 @@ class GeneticAlgorithmConfig:
     retune_closed_root: bool = True
     include_second_register: bool = False
     optimize_endhole: bool = False
-    optimize_bevel: bool = True
-    independent_hole_geometry: bool = False
+    optimize_bevel: bool | None = None
+    independent_hole_geometry: bool | None = None
     max_outer_diameter_m: float = 0.016
     minimum_wall_m: float = 0.0009
     q_reward_weight: float = 0.0
@@ -170,6 +169,12 @@ class GeneticAlgorithmConfig:
     pareto: bool = False
 
     def __post_init__(self) -> None:
+        if self.optimize_bevel is not None or self.independent_hole_geometry is not None:
+            warnings.warn(
+                "optimize_bevel and independent_hole_geometry are deprecated and ignored; "
+                "both tonehole radii are always optimized independently.",
+                DeprecationWarning, stacklevel=2,
+            )
         if not isinstance(self.population_size, int) or isinstance(self.population_size, bool):
             raise ValueError("population_size must be an integer.")
         if not isinstance(self.generations, int) or isinstance(self.generations, bool):
@@ -245,7 +250,7 @@ class GeneticAlgorithmConfig:
 
 @dataclass
 class GeometryDNA:
-    """Physical geometry values in a legacy-compatible 20/21 or 31/32-value layout."""
+    """Physical geometry; optimized DNA uses independent inner and outer radii."""
 
     pipe_length_m: float
     hole_positions_m: np.ndarray
@@ -255,8 +260,22 @@ class GeometryDNA:
     endhole_radius_m: float | None = None
     chimney_heights_m: np.ndarray | None = None
     hole_bevels_deg: np.ndarray | None = None
+    hole_inner_radii_m: np.ndarray | None = None
+    hole_outer_radii_m: np.ndarray | None = None
 
     def to_vector(self) -> np.ndarray:
+        if self.hole_inner_radii_m is not None or self.hole_outer_radii_m is not None:
+            if self.hole_inner_radii_m is None or self.hole_outer_radii_m is None or self.chimney_heights_m is None:
+                raise ValueError("Both tonehole radii and chimney heights are required.")
+            if any(np.asarray(values).shape != (6,) for values in (
+                self.hole_inner_radii_m, self.hole_outer_radii_m, self.chimney_heights_m,
+            )):
+                raise ValueError("Independent hole arrays must each contain six values.")
+            return np.r_[
+                self.pipe_length_m, self.hole_positions_m, self.bore_radii_at_holes_m,
+                self.hole_outer_radii_m, self.chimney_heights_m, self.hole_inner_radii_m,
+                [] if self.endhole_radius_m is None else [self.endhole_radius_m],
+            ]
         if (self.chimney_heights_m is None) != (self.hole_bevels_deg is None):
             raise ValueError("Independent chimney heights and bevels must be supplied together.")
         if self.chimney_heights_m is not None:
@@ -280,6 +299,7 @@ class GeometryDNA:
 
     @classmethod
     def from_vector(cls, vector: np.ndarray) -> "GeometryDNA":
+        """Decode a legacy physical vector containing bevel angles."""
         vector = np.asarray(vector, dtype=float)
         if vector.shape not in ((20,), (21,), (31,), (32,)):
             raise ValueError(
@@ -299,8 +319,31 @@ class GeometryDNA:
             hole_bevels_deg=vector[25:31].copy() if independent else None,
         )
 
+    @classmethod
+    def from_radius_vector(cls, vector: np.ndarray) -> "GeometryDNA":
+        """Decode a physical vector containing outer and inner radii."""
+        vector = np.asarray(vector, dtype=float)
+        if vector.shape not in ((31,), (32,)):
+            raise ValueError("A radius genome must contain 31 genes, or 32 with an endhole.")
+        outer, heights, inner = vector[13:19], vector[19:25], vector[25:31]
+        angles = np.degrees(np.arctan2(np.abs(inner - outer), heights))
+        return cls(
+            pipe_length_m=float(vector[0]),
+            hole_positions_m=vector[1:7].copy(),
+            bore_radii_at_holes_m=vector[7:13].copy(),
+            hole_diameters_m=2 * np.minimum(inner, outer),
+            bevel_deg=float(np.mean(angles)),
+            endhole_radius_m=float(vector[31]) if len(vector) == 32 else None,
+            chimney_heights_m=heights.copy(),
+            hole_bevels_deg=angles,
+            hole_inner_radii_m=inner.copy(),
+            hole_outer_radii_m=outer.copy(),
+        )
+
     @property
     def dimensional_values(self) -> np.ndarray:
+        if self.hole_inner_radii_m is not None:
+            return self.to_vector()
         values = np.r_[
             self.pipe_length_m, self.hole_positions_m,
             self.bore_radii_at_holes_m, self.hole_diameters_m,
@@ -533,20 +576,13 @@ class _GeometryGenomeCodec:
     def _seed_physical_vector(self) -> np.ndarray:
         positions = self.seed_layout.positions_m
         radii = self._seed_radii_at(positions, self.seed_bore.length_m)
-        return GeometryDNA(
-            self.seed_bore.length_m,
-            positions,
-            radii,
-            self.seed_layout.diameters_m,
-            self._seed_bevel(),
-            self.seed_bore.segments[-1][1] if self.config.optimize_endhole else None,
-            chimney_heights_m=np.asarray([
-                hole.chimney_height_m for hole in self.seed_layout.holes
-            ]) if self.config.independent_hole_geometry else None,
-            hole_bevels_deg=np.asarray([
-                hole.bevel_deg for hole in self.seed_layout.holes
-            ]) if self.config.independent_hole_geometry else None,
-        ).to_vector()
+        return np.r_[
+            self.seed_bore.length_m, positions, radii,
+            [hole.radius_out_m for hole in self.seed_layout.holes],
+            [hole.chimney_height_m for hole in self.seed_layout.holes],
+            [hole.radius_in_m for hole in self.seed_layout.holes],
+            [self.seed_bore.segments[-1][1]] if self.config.optimize_endhole else [],
+        ]
 
     def _gene_scales(self) -> np.ndarray:
         values = self._physical_seed
@@ -556,16 +592,11 @@ class _GeometryGenomeCodec:
         scales[7:13] = np.maximum(np.abs(values[7:13]) * max(
             self.config.bore_radius_variation_fraction, 0.1
         ), 1e-4)
-        scales[13:19] = 0.0015
-        if self.config.independent_hole_geometry:
-            scales[19:25] = 0.001
-            scales[25:31] = 10.0
-            if len(values) == 32:
-                scales[31] = max(abs(values[31]) * 0.3, 1e-4)
-        else:
-            scales[19] = 10.0
-            if len(values) == 21:
-                scales[20] = max(abs(values[20]) * 0.3, 1e-4)
+        scales[13:19] = 0.00075
+        scales[19:25] = 0.001
+        scales[25:31] = 0.00075
+        if len(values) == 32:
+            scales[31] = max(abs(values[31]) * 0.3, 1e-4)
         return scales
 
     def physical_vector(self, genome: np.ndarray) -> np.ndarray:
@@ -573,6 +604,9 @@ class _GeometryGenomeCodec:
         physical = self._physical_seed + genome * self.scales
         physical[7:13] = MAX_BORE_RADIUS_M - genome[7:13] * (
             MAX_BORE_RADIUS_M - MIN_BORE_RADIUS_M
+        )
+        physical[25:31] = MIN_HOLE_DIAMETER_M / 2 + genome[25:31] * (
+            MIN_BORE_RADIUS_M - MIN_HOLE_DIAMETER_M / 2
         )
         if self.config.optimize_endhole:
             physical[-1] = MAX_ENDHOLE_RADIUS_M - genome[-1] * (
@@ -590,6 +624,9 @@ class _GeometryGenomeCodec:
         genome[7:13] = (MAX_BORE_RADIUS_M - physical[7:13]) / (
             MAX_BORE_RADIUS_M - MIN_BORE_RADIUS_M
         )
+        genome[25:31] = (physical[25:31] - MIN_HOLE_DIAMETER_M / 2) / (
+            MIN_BORE_RADIUS_M - MIN_HOLE_DIAMETER_M / 2
+        )
         if self.config.optimize_endhole:
             genome[-1] = (MAX_ENDHOLE_RADIUS_M - physical[-1]) / (
                 MAX_ENDHOLE_RADIUS_M - MIN_ENDHOLE_RADIUS_M
@@ -597,7 +634,7 @@ class _GeometryGenomeCodec:
         return self.repair(genome)
 
     def physical_dna(self, genome: np.ndarray) -> GeometryDNA:
-        return GeometryDNA.from_vector(self.physical_vector(genome))
+        return GeometryDNA.from_radius_vector(self.physical_vector(genome))
 
     def repair(self, vector: np.ndarray) -> np.ndarray:
         """Validate genome structure and bounded radius genes without changing them."""
@@ -606,11 +643,11 @@ class _GeometryGenomeCodec:
             raise ValueError("Genome genes must be finite and match the configured schema.")
         radius_genes = vector[self.radius_indices()]
         if np.any((radius_genes < 0.0) | (radius_genes > 1.0)):
-            raise ValueError("Bore and optimized endhole genes must be within [0, 1].")
+            raise ValueError("Bore, inner tonehole and optimized endhole genes must be within [0, 1].")
         return vector.copy()
 
     def radius_indices(self) -> np.ndarray:
-        indices = list(range(7, 13))
+        indices = list(range(7, 13)) + list(range(25, 31))
         if self.config.optimize_endhole:
             indices.append(len(self._physical_seed) - 1)
         return np.asarray(indices, dtype=int)
@@ -618,16 +655,15 @@ class _GeometryGenomeCodec:
     def radius_search_scales(self) -> np.ndarray:
         scales = self.scales[self.radius_indices()].copy()
         scales[:6] /= MAX_BORE_RADIUS_M - MIN_BORE_RADIUS_M
+        scales[6:12] /= MIN_BORE_RADIUS_M - MIN_HOLE_DIAMETER_M / 2
         if self.config.optimize_endhole:
             scales[-1] /= MAX_ENDHOLE_RADIUS_M - MIN_ENDHOLE_RADIUS_M
         return scales
 
-    def _seed_bevel(self) -> float:
-        return float(np.mean([hole.bevel_deg for hole in self.seed_layout.holes]))
-
     def from_geometry(self) -> np.ndarray:
         physical = self._physical_seed.copy()
         physical[7:13] = np.clip(physical[7:13], MIN_BORE_RADIUS_M, MAX_BORE_RADIUS_M)
+        physical[25:31] = np.clip(physical[25:31], MIN_HOLE_DIAMETER_M / 2, MIN_BORE_RADIUS_M)
         if self.config.optimize_endhole:
             physical[-1] = np.clip(physical[-1], MIN_ENDHOLE_RADIUS_M, MAX_ENDHOLE_RADIUS_M)
         return self.normalized_vector(physical)
@@ -672,47 +708,20 @@ class _GeometryGenomeCodec:
         below(np.diff(positions), gaps, 0.018)
         below(dna.pipe_length_m - positions[-1], MIN_BOTTOM_END_DISTANCE_M, 0.03)
         below(dna.bore_radii_at_holes_m, 0.0, 0.001)
-        below(
-            dna.bore_radii_at_holes_m - dna.hole_diameters_m / 2,
-            0.0,
+        assert dna.hole_outer_radii_m is not None and dna.chimney_heights_m is not None
+        below(dna.hole_outer_radii_m, MIN_HOLE_DIAMETER_M / 2, 0.00075)
+        above(dna.hole_outer_radii_m, MAX_HOLE_DIAMETER_M / 2, 0.00075)
+        above(
+            dna.bore_radii_at_holes_m,
+            self.config.max_outer_diameter_m / 2 - self.config.minimum_wall_m,
             0.001,
         )
-        below(dna.hole_diameters_m, MIN_HOLE_DIAMETER_M, 0.0015)
-        above(dna.hole_diameters_m, MAX_HOLE_DIAMETER_M, 0.0015)
-
-        if self.config.independent_hole_geometry:
-            below(dna.bore_radii_at_holes_m, MIN_HOLE_DIAMETER_M / 2, 0.001)
-            above(
-                dna.bore_radii_at_holes_m,
-                self.config.max_outer_diameter_m / 2 - self.config.minimum_wall_m,
-                0.001,
-            )
-            below(dna.chimney_heights_m, self.config.minimum_wall_m, 0.001)
-            above(
-                dna.chimney_heights_m,
-                self.config.max_outer_diameter_m / 2 - dna.bore_radii_at_holes_m,
-                0.001,
-            )
-            bevels = (
-                dna.hole_bevels_deg if self.config.optimize_bevel
-                else np.asarray([hole.bevel_deg for hole in self.seed_layout.holes])
-            )
-            if self.config.optimize_bevel:
-                below(bevels, 0.0, MAX_BEVEL_DEG)
-                above(bevels, MAX_BEVEL_DEG, MAX_BEVEL_DEG)
-            for index, (hole, angle) in enumerate(zip(self.seed_layout.holes, bevels)):
-                side = "bore" if self.config.optimize_bevel else hole.bevel_side
-                if side == "bore" and 0.0 <= angle <= MAX_BEVEL_DEG:
-                    inner = (
-                        dna.hole_diameters_m[index] / 2
-                        + dna.chimney_heights_m[index] * np.tan(np.radians(angle))
-                    )
-                    violations.append(
-                        (max(0.0, inner - dna.bore_radii_at_holes_m[index]), 0.001)
-                    )
-        elif self.config.optimize_bevel:
-            below(dna.bevel_deg, 0.0, MAX_BEVEL_DEG)
-            above(dna.bevel_deg, MAX_BEVEL_DEG, MAX_BEVEL_DEG)
+        below(dna.chimney_heights_m, self.config.minimum_wall_m, 0.001)
+        above(
+            dna.chimney_heights_m,
+            self.config.max_outer_diameter_m / 2 - dna.bore_radii_at_holes_m,
+            0.001,
+        )
         terminal_length = (
             self.seed_bore.length_m - self.seed_bore.segments[-2][0]
             if len(self.seed_bore.segments) > 2 else 0.020
@@ -736,23 +745,21 @@ class _GeometryGenomeCodec:
             or np.any(np.diff(dna.hole_positions_m) <= 0)
             or dna.hole_positions_m[-1] >= dna.pipe_length_m - terminal_length
             or np.any(dna.bore_radii_at_holes_m <= 0)
-            or np.any(dna.hole_diameters_m <= 0)
-            or (dna.chimney_heights_m is not None and np.any(dna.chimney_heights_m <= 0))
+            or dna.hole_outer_radii_m is None
+            or np.any(dna.hole_outer_radii_m <= 0)
+            or dna.chimney_heights_m is None
+            or np.any(dna.chimney_heights_m <= 0)
             or (dna.endhole_radius_m is not None and dna.endhole_radius_m <= 0)
             or not np.all(np.isfinite(values))
         ):
             return False
-        if self.config.optimize_bevel:
-            bevels = (
-                dna.hole_bevels_deg if dna.hole_bevels_deg is not None
-                else np.asarray([dna.bevel_deg])
-            )
-        else:
-            bevels = np.asarray([hole.bevel_deg for hole in self.seed_layout.holes])
-        return bool(np.all((bevels >= 0) & (bevels <= MAX_BEVEL_DEG)))
+        return True
 
     def decode(self, vector: np.ndarray) -> tuple[TaperedBoreGeometry, ToneholeLayout]:
         dna = self.physical_dna(vector)
+        assert dna.hole_inner_radii_m is not None
+        assert dna.hole_outer_radii_m is not None
+        assert dna.chimney_heights_m is not None
         seed_profile = self._resized_seed(dna.pipe_length_m)
         seed_points = np.asarray(seed_profile.segments, dtype=float)
         knot_positions = np.unique(
@@ -790,22 +797,12 @@ class _GeometryGenomeCodec:
         )
         holes = ToneholeLayout(
             [
-                UndercutTonehole(
+                UndercutTonehole.from_radii(
                     label=hole.label,
                     position_m=float(dna.hole_positions_m[index]),
-                    diameter_m=float(dna.hole_diameters_m[index]),
-                    chimney_height_m=(
-                        float(dna.chimney_heights_m[index])
-                        if dna.chimney_heights_m is not None else hole.chimney_height_m
-                    ),
-                    bevel_deg=(
-                        float(dna.hole_bevels_deg[index]) if dna.hole_bevels_deg is not None
-                        else dna.bevel_deg if self.config.optimize_bevel else hole.bevel_deg
-                    ),
-                    bevel_side=(
-                        "bore" if self.config.independent_hole_geometry and self.config.optimize_bevel
-                        else hole.bevel_side
-                    ),
+                    radius_in_m=float(dna.hole_inner_radii_m[index]),
+                    radius_out_m=float(dna.hole_outer_radii_m[index]),
+                    chimney_height_m=float(dna.chimney_heights_m[index]),
                 )
                 for index, hole in enumerate(self.seed_layout.holes)
             ]
@@ -1100,9 +1097,6 @@ class GeneticGeometryOptimizer:
             scales[7:13] = 0.0
             if self.config.optimize_endhole:
                 scales[-1] = 0.0
-        if not self.config.optimize_bevel:
-            bevel = slice(25, 31) if self.config.independent_hole_geometry else slice(19, 20)
-            scales[bevel] = 0.0
         return scales
 
     def _initial_population(
@@ -1125,8 +1119,8 @@ class GeneticGeometryOptimizer:
 
     def _archive_context(self, notes: tuple[str, ...]) -> dict[str, Any]:
         context: dict[str, Any] = {
-            "scoring_revision": 8,
-            "genome_schema": 4 if self.config.independent_hole_geometry else 3,
+            "scoring_revision": 9,
+            "genome_schema": 6,
             "genome_representation": "bounded_radius_seed_centered_normalized",
             "key": asdict(self.key_config),
             "tuning": asdict(self.tuning),
@@ -1142,12 +1136,10 @@ class GeneticGeometryOptimizer:
                 "bore_radius_range_m": [MIN_BORE_RADIUS_M, MAX_BORE_RADIUS_M],
                 "endhole_radius_range_m": [MIN_ENDHOLE_RADIUS_M, MAX_ENDHOLE_RADIUS_M],
                 "optimize_endhole": self.config.optimize_endhole,
-                "optimize_bevel": self.config.optimize_bevel,
-                "max_bevel_deg": MAX_BEVEL_DEG,
+                "inner_tonehole_radius_range_m": [MIN_HOLE_DIAMETER_M / 2, MIN_BORE_RADIUS_M],
                 "retune_closed_root": self.config.retune_closed_root,
                 "include_second_register": self.config.include_second_register,
                 "root_relative_q": self.config.root_relative_q,
-                "independent_hole_geometry": self.config.independent_hole_geometry,
                 "max_outer_diameter_m": self.config.max_outer_diameter_m,
                 "minimum_wall_m": self.config.minimum_wall_m,
                 "q_reward_weight": self.config.q_reward_weight,
@@ -1180,9 +1172,6 @@ class GeneticGeometryOptimizer:
             scales[7:13] = 0.0
             if self.config.optimize_endhole:
                 scales[-1] = 0.0
-        if not self.config.optimize_bevel:
-            bevel = slice(25, 31) if self.config.independent_hole_geometry else slice(19, 20)
-            scales[bevel] = 0.0
         for _ in range(1000):
             candidate = self._bounded_random_step(seed, scales, rng)
             key = self._individual_key(candidate)
@@ -1255,9 +1244,7 @@ class GeneticGeometryOptimizer:
     ) -> np.ndarray:
         child = self._tournament(population, scores, rng).copy()
         if rng.random() < self.config.crossover_rate:
-            offsets = [1, 7, 13]
-            if self.config.independent_hole_geometry:
-                offsets += [19, 25]
+            offsets = [1, 7, 13, 19, 25]
             for block, costs in enumerate(block_costs):
                 if costs is None:
                     parent = self._tournament(population, scores, rng)
@@ -1289,9 +1276,7 @@ class GeneticGeometryOptimizer:
             alpha = rng.random(size=first.shape)
             child = first + alpha * (second - first)
             inherit_first = rng.random(size=6) < 0.5
-            offsets = [1, 7, 13]
-            if self.config.independent_hole_geometry:
-                offsets += [19, 25]
+            offsets = [1, 7, 13, 19, 25]
             for offset in offsets:
                 block = slice(offset, offset + 6)
                 child[block] = np.where(inherit_first, first[block], second[block])
@@ -1311,17 +1296,13 @@ class GeneticGeometryOptimizer:
             ["pipe_length"]
             + [f"position_{label}" for label in ACTIVE_HOLE_LABELS]
             + [f"bore_radius_{label}" for label in ACTIVE_HOLE_LABELS]
-            + [f"diameter_{label}" for label in ACTIVE_HOLE_LABELS]
+            + [f"outer_radius_{label}" for label in ACTIVE_HOLE_LABELS]
         )
         units = ["normalized"] * len(names)
         dna = self.codec.physical_dna(seed)
-        if dna.chimney_heights_m is not None:
-            names += [f"chimney_{label}" for label in ACTIVE_HOLE_LABELS]
-            names += [f"bevel_{label}" for label in ACTIVE_HOLE_LABELS]
-            units += ["normalized"] * 12
-        else:
-            names.append("bevel")
-            units.append("normalized")
+        names += [f"chimney_{label}" for label in ACTIVE_HOLE_LABELS]
+        names += [f"inner_radius_{label}" for label in ACTIVE_HOLE_LABELS]
+        units += ["normalized"] * 12
         if dna.endhole_radius_m is not None:
             names.append("endhole_radius")
             units.append("normalized")
@@ -1341,12 +1322,6 @@ class GeneticGeometryOptimizer:
     def _local_neighbors(self, vector: np.ndarray) -> list[np.ndarray]:
         neighbors: dict[tuple[float, ...], np.ndarray] = {}
         for index in range(len(vector)):
-            is_bevel = (
-                25 <= index < 31 if self.config.independent_hole_geometry
-                else index == 19
-            )
-            if is_bevel and not self.config.optimize_bevel:
-                continue
             if (
                 7 <= index < 13
                 and self.config.bore_radius_variation_fraction == 0
@@ -1357,7 +1332,7 @@ class GeneticGeometryOptimizer:
                 and self.config.bore_radius_variation_fraction == 0
             ):
                 continue
-            step = 0.1 if is_bevel else 0.02
+            step = 0.02
             for direction in (-1, 1):
                 proposal = vector.copy()
                 proposal[index] += direction * step

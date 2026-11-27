@@ -21,7 +21,7 @@ def optimize_undercut(layout: ToneholeLayout, bevel_deg: float = 0.0) -> Undercu
     second-octave objective can optimize `bevel_deg` in a subsequent calibration.
     """
     holes = [
-        replace(hole, bevel_deg=bevel_deg)
+        replace(hole, bevel_deg=bevel_deg, inner_radius_m=None, outer_radius_m=None)
         for hole in layout.holes
     ]
     return UndercutOptimizationResult(ToneholeLayout(holes))

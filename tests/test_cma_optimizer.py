@@ -52,11 +52,16 @@ def test_cma_search_is_reproducible_and_obeys_budget(tmp_path, monkeypatch):
         assert result.generations == len(reports)
         assert result.logbook_path is not None
         log = json.loads(result.logbook_path.read_text())
-        assert log["schema_version"] == 2
+        assert log["schema_version"] == 3
         assert log["genome_representation"] == "bounded_radius_seed_centered_normalized"
         assert log["algorithm"] == "cma-es"
         assert log["result"]["evaluations"] == result.evaluations
         assert len(log["generation_history"]) == result.generations
+        assert log["generation_history"][0]["sigma_used"] == pytest.approx(1.0)
+        assert log["generation_history"][0]["coordinate_std_min"] > 0
+        assert log["generation_history"][0]["coordinate_std_max"] >= (
+            log["generation_history"][0]["coordinate_std_median"]
+        )
         outcomes.append((result.final_cost, result.dna.to_vector(), reports))
     assert outcomes[0][0] == outcomes[1][0]
     np.testing.assert_array_equal(outcomes[0][1], outcomes[1][1])
@@ -149,10 +154,10 @@ def test_cma_tells_strategy_penalized_unrepaired_bore_candidate(monkeypatch):
     assert observed["cost"] >= 0.5
 
 
-def test_ask_tell_preserves_samples_and_caches_repaired_duplicates(monkeypatch):
+def test_ask_tell_preserves_samples_and_caches_repaired_duplicates(tmp_path, monkeypatch):
     optimizer = make_optimizer(
         population_size=4, generations=1, max_evaluations=2, random_seed=2,
-        workers=1, local_refinement_passes=0,
+        workers=1, local_refinement_passes=0, logbook_directory=tmp_path,
     )
     monkeypatch.setattr(optimizer._scorer, "_score", fake_score)
     seed = optimizer.codec.from_geometry()
@@ -163,6 +168,8 @@ def test_ask_tell_preserves_samples_and_caches_repaired_duplicates(monkeypatch):
     class Strategy:
         def __init__(self, x0, sigma, options):
             self.x0 = np.asarray(x0)
+            self.sigma = sigma
+            self.stds = sigma * np.asarray(options["CMA_stds"])
 
         def stop(self):
             return {}
@@ -177,6 +184,7 @@ def test_ask_tell_preserves_samples_and_caches_repaired_duplicates(monkeypatch):
         def tell(self, samples, values):
             observations["told"] = samples
             observations["values"] = values
+            self.sigma = 0.75
 
     monkeypatch.setattr("tin_whistle_openwind.cma_optimizer.cma.CMAEvolutionStrategy", Strategy)
     result = optimizer.optimize(["Degree_1"])
@@ -187,6 +195,54 @@ def test_ask_tell_preserves_samples_and_caches_repaired_duplicates(monkeypatch):
     assert observations["values"][1] == observations["values"][2]
     assert result.evaluations == 2
     assert result.final_cost < result.initial_cost
+    log = json.loads(result.logbook_path.read_text())
+    row = log["generation_history"][0]
+    assert row["duplicate_candidates"] == 2
+    assert row["previously_cached_candidates"] == 2
+    assert row["new_unique_candidates"] == 1
+    assert row["sigma_used"] == 1.0
+    assert row["sigma_next"] == 0.75
+    assert row["population_cost_min"] == 0.0
+    assert row["population_cost_median"] == 12.5
+    assert row["population_cost_max"] == 25.0
+    assert log["search_start_cost"] == 25.0
+
+
+def test_log_distinguishes_cross_generation_cache_hits(tmp_path, monkeypatch):
+    optimizer = make_optimizer(
+        population_size=4, generations=2, max_evaluations=10, workers=1,
+        local_refinement_passes=0, logbook_directory=tmp_path,
+    )
+    monkeypatch.setattr(optimizer._scorer, "_score", fake_score)
+
+    class Strategy:
+        def __init__(self, x0, sigma, options):
+            self.x0 = np.asarray(x0)
+            self.sigma = sigma
+            self.stds = sigma * np.asarray(options["CMA_stds"])
+            self.generation = 0
+
+        def stop(self):
+            return {}
+
+        def ask(self):
+            self.generation += 1
+            samples = [self.x0.copy() for _ in range(4)]
+            for index, sample in enumerate(samples):
+                sample[13] += (index + (0 if self.generation == 1 else 2)) * 0.1
+            return samples
+
+        def tell(self, samples, values):
+            pass
+
+    monkeypatch.setattr("tin_whistle_openwind.cma_optimizer.cma.CMAEvolutionStrategy", Strategy)
+    result = optimizer.optimize(["Degree_1"])
+    first, second = json.loads(result.logbook_path.read_text())["generation_history"]
+
+    assert first["duplicate_candidates"] == second["duplicate_candidates"] == 0
+    assert (first["previously_cached_candidates"], first["new_unique_candidates"]) == (1, 3)
+    assert (second["previously_cached_candidates"], second["new_unique_candidates"]) == (2, 2)
+    assert result.evaluations == 6
 
 
 def test_archive_warm_start_rescores_and_preserves_seed_baseline(tmp_path, monkeypatch):
@@ -195,6 +251,8 @@ def test_archive_warm_start_rescores_and_preserves_seed_baseline(tmp_path, monke
     class Strategy:
         def __init__(self, x0, sigma, options):
             self.x0 = np.asarray(x0).copy()
+            self.sigma = sigma
+            self.stds = sigma * np.asarray(options["CMA_stds"])
             starts.append(self.x0.copy())
 
         def stop(self):
@@ -302,13 +360,13 @@ def test_cma_coordinates_are_unbounded_and_dimensionless():
     seed = optimizer.codec.from_geometry()
     indices, units, _ = optimizer._coordinates(seed)
     assert not set(range(7, 13)) & set(indices)
-    assert not set(range(25, 31)) & set(indices)
+    assert set(range(25, 31)).issubset(indices)
     assert np.all(units[25:31] == 1)
     candidate = seed.copy()
-    candidate[indices] += 100 * units[indices]
+    candidate[13] += 100 * units[13]
     encoded = optimizer.codec.repair(candidate)
     assert encoded == pytest.approx(candidate)
-    assert optimizer.codec.physical_vector(encoded)[13] > 0.1
+    assert optimizer.codec.physical_vector(encoded)[13] > 0.05
 
 
 @pytest.mark.parametrize("changes", [

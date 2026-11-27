@@ -109,8 +109,9 @@ def test_tapered_bore_and_undercut_validation():
     assert hole.radius_out_m > hole.radius_in_m
     maximum_bevel = UndercutTonehole("maximum", 0.1, 0.006, 0.003, bevel_deg=30.0)
     assert maximum_bevel.bevel_deg == 30.0
+    assert UndercutTonehole("steep", 0.1, 0.006, 0.003, bevel_deg=45.0).bevel_deg == 45.0
     with pytest.raises(ValueError):
-        UndercutTonehole("bad", 0.1, 0.006, 0.003, bevel_deg=31.0)
+        UndercutTonehole("bad", 0.1, 0.006, 0.003, bevel_deg=90.0)
 
 
 def test_conical_bore_side_hole_survives_acoustic_offset_and_export(monkeypatch):
@@ -241,8 +242,10 @@ def test_pipeline_uses_requested_mouthpiece_through_all_stages(monkeypatch):
         optimized_mouthpieces.append((mouthpiece, optimize_endhole))
         return SimpleNamespace(bore=bore)
 
-    def fake_optimize_toneholes(key_config, optimized_bore, temperament, mouthpiece=None):
-        optimized_mouthpieces.append(mouthpiece)
+    def fake_optimize_toneholes(
+        key_config, optimized_bore, temperament, mouthpiece=None, chimney_height_m=0.003
+    ):
+        optimized_mouthpieces.append((mouthpiece, chimney_height_m))
         return SimpleNamespace(layout=layout, bore=bore)
 
     class FakeCMAOptimizer:
@@ -272,13 +275,13 @@ def test_pipeline_uses_requested_mouthpiece_through_all_stages(monkeypatch):
     )
 
     pipeline.run_stage_1_length_endhole_optimization()
-    pipeline.run_stage_2_tonehole_optimization(bore)
+    pipeline.run_stage_2_tonehole_optimization(bore, chimney_height_m=0.0022)
     pipeline.run_cma_refinement(bore, layout)
     design = pipeline.run_stage_3_undercut_optimization(bore, layout)
 
     assert optimized_mouthpieces == [
         (pipeline.mouthpiece, False),
-        pipeline.mouthpiece,
+        (pipeline.mouthpiece, 0.0022),
     ]
     assert bevels == []
     assert design.holes is layout
