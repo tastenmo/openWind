@@ -6,7 +6,7 @@ from .geometry import (
 	WhistleGeometryFactory,
 	WhistleInstrument,
 )
-from .cma_optimizer import CMAAlgorithmConfig, CMAGeometryOptimizer, CMAOptimizationResult
+from .cma_optimizer import CMAAlgorithmConfig, CMAGenerationProgress, CMAGeometryOptimizer, CMAOptimizationResult
 from .genetic_optimizer import GeometryDNA
 from .keys import SUPPORTED_KEYS, WhistleKeyConfig
 from .pipeline import FinalWhistleDesign, WhistleDesignPipeline
@@ -22,6 +22,7 @@ __all__ = [
 	"EQUAL_TEMPERAMENT",
 	"FinalWhistleDesign",
 	"CMAAlgorithmConfig",
+	"CMAGenerationProgress",
 	"CMAGeometryOptimizer",
 	"CMAOptimizationResult",
 	"GeometryDNA",

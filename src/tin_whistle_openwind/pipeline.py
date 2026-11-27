@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Sequence
 
 from .geometry import PipeGeometry, TaperedBoreGeometry, UndercutTonehole, WhistleGeometryFactory
-from .cma_optimizer import CMAAlgorithmConfig, CMAGeometryOptimizer, CMAOptimizationResult
+from .cma_optimizer import (
+    CMAAlgorithmConfig, CMAGenerationProgress, CMAGeometryOptimizer, CMAOptimizationResult,
+)
 from .keys import SUPPORTED_KEYS, WhistleKeyConfig, inner_radius_m, pipe_length_m, scale_mouthpiece_length_m
 from .optimize_bore import LengthEndholeOptimizationResult, optimize_length_endhole
 from .optimize_toneholes import optimize_toneholes
@@ -71,6 +73,8 @@ class WhistleDesignPipeline:
         self.tonehole_result: ToneholeOptimizationResult | None = None
         self.undercut_result: UndercutOptimizationResult | None = None
         self.cma_result: CMAOptimizationResult | None = None
+        self._cma_optimizer: CMAGeometryOptimizer | None = None
+        self._cma_inputs: dict[str, Any] | None = None
 
     def run_stage_1_length_endhole_optimization(
         self, starting_bore_radius_m: float | None = None
@@ -103,17 +107,36 @@ class WhistleDesignPipeline:
         config: CMAAlgorithmConfig | None = None,
         notes: Sequence[str] | None = None,
         progress_callback: Callable[[int, float, int], None] | None = None,
+        *,
+        resume: bool = False,
+        diagnostics_callback: Callable[[CMAGenerationProgress], None] | None = None,
+        resume_sigma: float | None = None,
     ) -> CMAOptimizationResult:
-        """Refine a bore/layout candidate with scalar CMA-ES."""
-        self.cma_result = CMAGeometryOptimizer(
-            self.key_config,
-            self.temperament,
-            bore,
-            holes,
-            temperature=self.geometry_factory.temperature,
-            mouthpiece=self.mouthpiece,
-            config=config,
-        ).optimize(notes=notes, progress_callback=progress_callback)
+        """Refine geometry, optionally continuing the strategy held by this pipeline."""
+        config = config or CMAAlgorithmConfig()
+        inputs = {
+            "key": asdict(self.key_config), "tuning": asdict(self.temperament),
+            "bore": asdict(bore), "holes": asdict(holes),
+            "mouthpiece": asdict(self.mouthpiece),
+            "temperature": self.geometry_factory.temperature, "config": asdict(config),
+        }
+        if resume and self._cma_optimizer is not None and inputs != self._cma_inputs:
+            raise ValueError("CMA seed or configuration changed; use resume=False to restart.")
+        if not resume or self._cma_optimizer is None:
+            self._cma_optimizer = CMAGeometryOptimizer(
+                self.key_config,
+                self.temperament,
+                bore,
+                holes,
+                temperature=self.geometry_factory.temperature,
+                mouthpiece=self.mouthpiece,
+                config=config,
+            )
+            self._cma_inputs = inputs
+        self.cma_result = self._cma_optimizer.optimize(
+            notes=notes, progress_callback=progress_callback, resume=resume,
+            diagnostics_callback=diagnostics_callback, resume_sigma=resume_sigma,
+        )
         return self.cma_result
 
     def run_stage_3_undercut_optimization(

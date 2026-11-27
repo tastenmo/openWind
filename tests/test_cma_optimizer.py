@@ -1,4 +1,6 @@
 import json
+from dataclasses import asdict, replace
+from pathlib import Path
 from time import perf_counter
 
 import numpy as np
@@ -52,7 +54,7 @@ def test_cma_search_is_reproducible_and_obeys_budget(tmp_path, monkeypatch):
         assert result.generations == len(reports)
         assert result.logbook_path is not None
         log = json.loads(result.logbook_path.read_text())
-        assert log["schema_version"] == 3
+        assert log["schema_version"] == 4
         assert log["genome_representation"] == "bounded_radius_seed_centered_normalized"
         assert log["algorithm"] == "cma-es"
         assert log["result"]["evaluations"] == result.evaluations
@@ -79,6 +81,341 @@ def test_budget_of_one_scores_only_seed(monkeypatch):
     assert result.generations == 0
     assert result.stop_reason == "evaluation_budget"
     assert result.final_cost == result.initial_cost
+
+
+@pytest.mark.parametrize("logging_enabled", [False, True])
+def test_generation_diagnostics_match_log_and_legacy_callback(tmp_path, monkeypatch, logging_enabled):
+    optimizer = make_optimizer(
+        population_size=4, generations=1, max_evaluations=5, sigma=0.1,
+        random_seed=42, workers=1, local_refinement_passes=0,
+        logbook_directory=tmp_path if logging_enabled else None,
+    )
+    monkeypatch.setattr(optimizer._scorer, "_score", fake_score)
+    legacy, diagnostics = [], []
+    first = optimizer.optimize(
+        ["Degree_1"], lambda *args: legacy.append(args),
+        resume=True, diagnostics_callback=diagnostics.append,
+    )
+    second = optimizer.optimize(
+        ["Degree_1"], lambda *args: legacy.append(args),
+        resume=True, diagnostics_callback=diagnostics.append,
+    )
+    assert len(diagnostics) == 2
+    for index, (report, old_report) in enumerate(zip(diagnostics, legacy), start=1):
+        assert report.generation == 1
+        assert report.total_generation == index
+        assert old_report == (report.generation, report.best_cost, report.unique_candidates_scored)
+        assert report.population_cost_min <= report.population_cost_median <= report.population_cost_max
+        assert report.sigma_used > 0
+    assert diagnostics[0].sigma_used == pytest.approx(0.1)
+    assert diagnostics[1].total_unique_candidates_scored == second.total_evaluations == 9
+    assert diagnostics[1].unique_candidates_scored == second.evaluations == 4
+    if logging_enabled:
+        assert first.logbook_path != second.logbook_path
+        for result, report in zip((first, second), diagnostics):
+            log = json.loads(result.logbook_path.read_text())
+            row = log["generation_history"][0]
+            assert all(row[key] == value for key, value in asdict(report).items())
+
+
+def test_resume_matches_uninterrupted_cma_state_and_random_sequence(tmp_path, monkeypatch):
+    settings = dict(
+        population_size=4, random_seed=42, workers=1, local_refinement_passes=0,
+        logbook_directory=tmp_path,
+    )
+    split = make_optimizer(generations=1, max_evaluations=5, **settings)
+    whole = make_optimizer(generations=2, max_evaluations=9, **settings)
+    observed = []
+
+    def score(vector, notes, *, retune):
+        observed.append(vector.copy())
+        return fake_score(vector, notes, retune=retune)
+
+    monkeypatch.setattr(split._scorer, "_score", score)
+    monkeypatch.setattr(whole._scorer, "_score", fake_score)
+    first = split.optimize(["Degree_1"], resume=True)
+    strategy = split._session.strategy
+    cache = split._scorer._cache
+    reports = []
+    second = split.optimize(["Degree_1"], lambda *args: reports.append(args), resume=True)
+    uninterrupted = whole.optimize(["Degree_1"])
+
+    assert not first.resumed and second.resumed
+    assert split._session.strategy is strategy
+    assert split._scorer._cache is cache
+    assert len(observed) == 9
+    assert first.evaluations == 5 and second.evaluations == 4
+    assert second.generations == 1 and second.total_generations == 2
+    assert second.total_evaluations == 9
+    assert reports[-1][0] == 1 and reports[-1][2] == 4
+    assert second.initial_cost == first.initial_cost
+    assert second.final_cost == uninterrupted.final_cost
+    for attr in ("mean", "pc", "pc2"):
+        np.testing.assert_array_equal(getattr(strategy, attr), getattr(whole._session.strategy, attr))
+    np.testing.assert_array_equal(strategy.sm.C, whole._session.strategy.sm.C)
+    np.testing.assert_array_equal(
+        strategy.adapt_sigma.ps, whole._session.strategy.adapt_sigma.ps
+    )
+    assert strategy.sigma == whole._session.strategy.sigma
+    assert list(cache) == list(whole._scorer._cache)
+    log = json.loads(second.logbook_path.read_text())
+    assert log["resumed"] and log["evaluations_before"] == 5
+    assert log["generations_before"] == 1
+    assert log["search_start_cost"] == first.final_cost
+    assert log["generation_history"][0]["total_generation"] == 2
+    assert log["generation_history"][0]["sigma_used"] == json.loads(
+        first.logbook_path.read_text()
+    )["generation_history"][-1]["sigma_next"]
+
+
+def test_resume_keeps_population_pending_at_budget_boundary(monkeypatch):
+    optimizer = make_optimizer(
+        population_size=4, generations=2, max_evaluations=6, random_seed=42,
+        workers=1, local_refinement_passes=0,
+    )
+    monkeypatch.setattr(optimizer._scorer, "_score", fake_score)
+    first = optimizer.optimize(["Degree_1"], resume=True)
+    assert first.generations == 1 and first.stop_reason == "evaluation_budget"
+    pending = optimizer._session.pending_samples
+    assert pending is not None
+    strategy = optimizer._session.strategy
+    told = []
+    tell = strategy.tell
+
+    def record_tell(samples, costs):
+        told.append(samples)
+        return tell(samples, costs)
+
+    monkeypatch.setattr(strategy, "tell", record_tell)
+    optimizer.optimize(["Degree_1"], resume=True)
+    assert told[0] is pending
+
+
+def test_resume_sigma_overrides_new_population_without_resetting_strategy(tmp_path, monkeypatch):
+    optimizer = make_optimizer(
+        population_size=4, generations=1, max_evaluations=5, sigma=0.1, random_seed=42,
+        workers=1, local_refinement_passes=0, logbook_directory=tmp_path,
+    )
+    monkeypatch.setattr(optimizer._scorer, "_score", fake_score)
+    reports = []
+    first = optimizer.optimize(["Degree_1"], resume=True, resume_sigma=0.02)
+    assert first.resume_sigma_requested == 0.02
+    assert first.resume_sigma_applied is None
+    assert json.loads(first.logbook_path.read_text())["generation_history"][0]["sigma_used"] == 0.1
+    strategy = optimizer._session.strategy
+    old_mean, old_covariance = strategy.mean.copy(), strategy.sm.C.copy()
+    old_pc, old_path = strategy.pc.copy(), strategy.adapt_sigma.ps.copy()
+    old_stds = strategy.stds.copy()
+    old_sigma = strategy.sigma
+    ask = strategy.ask
+    snapshots = []
+
+    def observe_ask():
+        snapshots.append((strategy.sigma, strategy.mean.copy(), strategy.sm.C.copy(),
+                          strategy.pc.copy(), strategy.adapt_sigma.ps.copy(), strategy.stds.copy()))
+        return ask()
+
+    monkeypatch.setattr(strategy, "ask", observe_ask)
+    resumed = optimizer.optimize(
+        ["Degree_1"], resume=True, resume_sigma=0.02, diagnostics_callback=reports.append,
+    )
+    assert optimizer._session.strategy is strategy
+    assert snapshots[0][0] == pytest.approx(0.02)
+    for actual, expected in zip(snapshots[0][1:5], (old_mean, old_covariance, old_pc, old_path)):
+        np.testing.assert_array_equal(actual, expected)
+    np.testing.assert_allclose(snapshots[0][5], old_stds * (0.02 / old_sigma))
+    assert reports[0].sigma_used == pytest.approx(0.02)
+    assert resumed.resume_sigma_applied == pytest.approx(0.02)
+    assert resumed.resume_sigma_pending is None
+    log = json.loads(resumed.logbook_path.read_text())
+    assert log["generation_history"][0]["sigma_used"] == pytest.approx(0.02)
+    assert log["result"]["resume_sigma_requested"] == pytest.approx(0.02)
+    assert log["result"]["resume_sigma_applied"] == pytest.approx(0.02)
+
+
+def test_resume_sigma_waits_for_pending_samples_and_survives_budget(monkeypatch):
+    optimizer = make_optimizer(
+        population_size=4, generations=1, max_evaluations=4, sigma=0.1, random_seed=42,
+        workers=1, local_refinement_passes=0,
+    )
+    monkeypatch.setattr(optimizer._scorer, "_score", fake_score)
+    first = optimizer.optimize(["Degree_1"], resume=True)
+    assert first.generations == 0
+    pending = optimizer._session.pending_samples
+    assert pending is not None
+    reports = []
+    second = optimizer.optimize(
+        ["Degree_1"], resume=True, resume_sigma=0.02, diagnostics_callback=reports.append,
+    )
+    assert second.generations == 1
+    assert reports[0].sigma_used == pytest.approx(0.1)
+    assert second.resume_sigma_applied is None
+    assert second.resume_sigma_pending == pytest.approx(0.02)
+    reports.clear()
+    third = optimizer.optimize(["Degree_1"], resume=True, diagnostics_callback=reports.append)
+    assert reports[0].sigma_used == pytest.approx(0.02)
+    assert third.resume_sigma_requested is None
+    assert third.resume_sigma_applied == pytest.approx(0.02)
+    assert third.resume_sigma_pending is None
+
+
+@pytest.mark.parametrize("value", [0.0, -0.01, np.nan, np.inf, True, "0.1"])
+def test_invalid_resume_sigma_is_rejected_without_state_change(monkeypatch, value):
+    optimizer = make_optimizer(
+        population_size=4, generations=1, max_evaluations=5, random_seed=42,
+        workers=1, local_refinement_passes=0,
+    )
+    monkeypatch.setattr(optimizer._scorer, "_score", fake_score)
+    optimizer.optimize(["Degree_1"], resume=True)
+    sigma = optimizer._session.strategy.sigma
+    with pytest.raises(ValueError, match="resume_sigma must be finite and positive"):
+        optimizer.optimize(["Degree_1"], resume=True, resume_sigma=value)
+    assert optimizer._session.strategy.sigma == sigma
+
+
+def test_resume_sigma_requires_resume(monkeypatch):
+    optimizer = make_optimizer(population_size=4, workers=1, local_refinement_passes=0)
+    monkeypatch.setattr(optimizer._scorer, "_score", fake_score)
+    with pytest.raises(ValueError, match="resume_sigma requires resume=True"):
+        optimizer.optimize(["Degree_1"], resume_sigma=0.02)
+    assert optimizer._session is None
+
+
+def test_pipeline_resumes_and_new_pipeline_or_explicit_restart_starts_fresh(monkeypatch):
+    from tin_whistle_openwind.genetic_optimizer import GeneticGeometryOptimizer
+
+    monkeypatch.setattr(GeneticGeometryOptimizer, "_score", staticmethod(fake_score))
+    template = make_optimizer(
+        population_size=4, generations=1, max_evaluations=5, random_seed=42,
+        workers=1, local_refinement_passes=0,
+    )
+    bore, holes = template.codec.seed_bore, template.codec.seed_layout
+    pipeline = WhistleDesignPipeline("Soprano_D")
+    config = template.config
+    first = pipeline.run_cma_refinement(bore, holes, config, ["Degree_1"], resume=True)
+    strategy = pipeline._cma_optimizer._session.strategy
+    second = pipeline.run_cma_refinement(
+        bore, holes, config, ["Degree_1"], resume=True, resume_sigma=0.02
+    )
+    assert second.resumed and second.total_generations == 2
+    assert second.resume_sigma_applied == pytest.approx(0.02)
+    assert pipeline._cma_optimizer._session.strategy is strategy
+
+    with pytest.raises(ValueError, match="seed or configuration changed"):
+        pipeline.run_cma_refinement(
+            bore.with_length(bore.length_m * 1.01), holes, config, ["Degree_1"], resume=True
+        )
+    with pytest.raises(ValueError, match="configuration changed"):
+        pipeline.run_cma_refinement(
+            bore, holes, replace(config, sigma=0.2), ["Degree_1"], resume=True
+        )
+    with pytest.raises(ValueError, match="notes or configuration changed"):
+        pipeline.run_cma_refinement(bore, holes, config, ["Degree_2"], resume=True)
+    restarted = pipeline.run_cma_refinement(bore, holes, config, ["Degree_1"], resume=False)
+    assert not restarted.resumed and restarted.total_generations == 1
+    assert pipeline._cma_optimizer._session.strategy is not strategy
+    assert restarted.final_cost == first.final_cost
+    fresh = WhistleDesignPipeline("Soprano_D").run_cma_refinement(
+        bore, holes, config, ["Degree_1"], resume=True
+    )
+    assert not fresh.resumed and fresh.total_evaluations == first.total_evaluations
+    assert fresh.final_cost == first.final_cost
+
+
+def test_resume_preserves_local_refinement_best_and_cache(monkeypatch):
+    optimizer = make_optimizer(
+        population_size=4, generations=1, max_evaluations=100, random_seed=42,
+        workers=1, local_refinement_passes=1,
+    )
+    monkeypatch.setattr(optimizer._scorer, "_score", fake_score)
+    first = optimizer.optimize(["Degree_1"], resume=True)
+    assert first.local_refinement_evaluations > 0
+    best = optimizer._session.best
+    scored = optimizer._scorer._evaluations
+    second = optimizer.optimize(["Degree_1"], resume=True)
+    assert second.final_cost <= best.cost
+    assert second.local_refinement_evaluations > 0
+    assert second.total_evaluations == scored + second.evaluations
+    assert second.evaluations <= optimizer.config.max_evaluations
+
+
+def test_resume_respects_cma_convergence_stop(monkeypatch):
+    optimizer = make_optimizer(
+        population_size=4, generations=1, max_evaluations=5, random_seed=42,
+        workers=1, local_refinement_passes=0,
+    )
+    monkeypatch.setattr(optimizer._scorer, "_score", fake_score)
+    first = optimizer.optimize(["Degree_1"], resume=True)
+    monkeypatch.setattr(optimizer._session.strategy, "stop", lambda: {"tolx": 1e-12})
+    sigma = optimizer._session.strategy.sigma
+    second = optimizer.optimize(["Degree_1"], resume=True, resume_sigma=0.02)
+    assert second.resumed and second.evaluations == second.generations == 0
+    assert second.total_evaluations == first.total_evaluations
+    assert second.stop_reason == "cma_stop: tolx"
+    assert second.resume_sigma_applied is None
+    assert second.resume_sigma_pending == pytest.approx(0.02)
+    assert optimizer._session.strategy.sigma == sigma
+
+
+def test_notebook_run_cell_resumes_on_reexecution(monkeypatch, capsys, tmp_path):
+    from tin_whistle_openwind.genetic_optimizer import GeneticGeometryOptimizer
+
+    monkeypatch.setattr(GeneticGeometryOptimizer, "_score", staticmethod(fake_score))
+    template = make_optimizer(
+        population_size=4, generations=1, max_evaluations=5, random_seed=42,
+        workers=1, local_refinement_passes=0, logbook_directory=tmp_path,
+    )
+    notebook = json.loads(
+        (Path(__file__).parents[1] / "notebooks/genetic_geometry_optimization.ipynb").read_text()
+    )
+    source = "".join(next(cell for cell in notebook["cells"] if cell["id"] == "ga-run")["source"])
+    scope = {
+        "pipeline": WhistleDesignPipeline("Soprano_D"),
+        "seed_bore": template.codec.seed_bore,
+        "seed_layout": template.codec.seed_layout,
+        "CMA_CONFIG": template.config,
+        "NOTES": ["Degree_1"],
+    }
+    exec(compile(source, "<notebook-run-cell>", "exec"), scope)
+    assert not scope["cma_result"].resumed
+    first = scope["cma_result"]
+    source_with_override = source.replace("RESUME_SIGMA = None", "RESUME_SIGMA = 0.02")
+    assert source_with_override != source
+    exec(compile(source_with_override, "<notebook-run-cell>", "exec"), scope)
+    assert scope["cma_result"].resumed
+    assert scope["cma_result"].total_generations == 2
+    assert scope["cma_result"].total_evaluations == 9
+    assert scope["cma_result"].resume_sigma_applied == pytest.approx(0.02)
+    output = capsys.readouterr().out
+    assert "Resumed: True" in output
+    assert "Generation 1 (execution 1/1)" in output
+    assert "Generation 2 (execution 1/1)" in output
+    assert output.count("sigma used=") == 2
+    assert output.count("population cost min/median/max=") == 2
+    for result in (first, scope["cma_result"]):
+        row = json.loads(result.logbook_path.read_text())["generation_history"][0]
+        assert f"sigma used={row['sigma_used']:.6g}" in output
+        assert (
+            f"population cost min/median/max={row['population_cost_min']:.6f}/"
+            f"{row['population_cost_median']:.6f}/{row['population_cost_max']:.6f}"
+        ) in output
+
+
+def test_resume_preserves_completed_generation_after_callback_interrupt(monkeypatch):
+    optimizer = make_optimizer(
+        population_size=4, generations=1, max_evaluations=5, random_seed=42,
+        workers=1, local_refinement_passes=0,
+    )
+    monkeypatch.setattr(optimizer._scorer, "_score", fake_score)
+
+    def interrupt(*args):
+        raise KeyboardInterrupt
+
+    with pytest.raises(KeyboardInterrupt):
+        optimizer.optimize(["Degree_1"], interrupt, resume=True)
+    result = optimizer.optimize(["Degree_1"], resume=True)
+    assert result.resumed and result.total_generations == 2
+    assert result.total_evaluations == 9 and result.evaluations == 4
 
 
 def test_real_cma_proposals_keep_radius_genes_bounded(monkeypatch):

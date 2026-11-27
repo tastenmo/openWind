@@ -30,6 +30,36 @@ CMA can subsequently vary the individual chimney heights.
 The evaluation limit counts unique normalized candidates including the seed,
 loaded winners and local refinement; a generation is not evaluated if it would
 exceed the limit.
+
+The optimization notebook passes `resume=True` to `run_cma_refinement`.
+Repeated executions on the same pipeline retain the complete CMA strategy
+(mean, covariance, sigma, evolution paths and random generator), score cache
+and best candidate. Each execution gets another configured generation and
+evaluation budget. `generations` and `evaluations` count the current execution;
+`total_generations`, `total_evaluations` and `resumed` describe the in-memory
+session. Logbooks also record cumulative generation/evaluation counters.
+Each completed execution writes a separate logbook; it does not append to the
+previous execution's file. The notebook prints the cumulative and per-execution
+generation numbers, sigma used, and population cost minimum, median and maximum.
+For other callers, `diagnostics_callback` receives a `CMAGenerationProgress`
+object even when logbook writing is disabled; the existing three-argument
+`progress_callback` remains available.
+Seed, notes and configuration must stay unchanged when resuming. Use
+`resume=False` (the API default) to explicitly restart. Restarting the notebook
+kernel discards all continuation state; the next run can still warm-start from
+compatible archived winners. CMA's own convergence stopping criteria remain
+active on resume. Local refinement retains its winner separately and does not
+recenter the CMA distribution.
+Set the notebook run cell's `RESUME_SIGMA` (or pass `resume_sigma` to
+`run_cma_refinement`) to a finite positive value to override the global sigma
+on each resume. `None` retains the adapted sigma; on a fresh run, the configured
+initial `sigma` is used instead. The override preserves the CMA mean, covariance,
+evolution paths and random state, and does not recenter on the best candidate.
+An already-sampled pending population is evaluated at its original sigma before
+the override is applied to the next newly sampled population. If no new
+population is sampled, the override remains pending across executions; a new
+non-`None` override replaces it. Results and logbooks record the requested,
+applied and pending override. CMA convergence stops are not bypassed.
 `result.stop_reason`, `result.evaluations` and `result.generations` describe the
 actual run. Local refinement is optional and can consume much of the budget.
 `result.initial_geometry_penalty` and `result.final_geometry_penalty` expose the

@@ -6,6 +6,7 @@ from concurrent.futures import ProcessPoolExecutor
 from contextlib import ExitStack
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
+from numbers import Real
 from pathlib import Path
 from time import perf_counter
 from typing import Callable, Sequence
@@ -115,10 +116,31 @@ class CMAOptimizationResult:
     winner_archive_path: Path | None = None
     archive_candidates_loaded: int = 0
     warm_start_used: bool = False
+    resumed: bool = False
+    total_generations: int = 0
+    total_evaluations: int = 0
+    resume_sigma_requested: float | None = None
+    resume_sigma_applied: float | None = None
+    resume_sigma_pending: float | None = None
 
     @property
     def improved(self) -> bool:
         return self.final_cost < self.initial_cost - 1e-6
+
+
+@dataclass(frozen=True)
+class CMAGenerationProgress:
+    """Live per-generation diagnostics, with execution and session counters."""
+
+    generation: int
+    total_generation: int
+    best_cost: float
+    unique_candidates_scored: int
+    total_unique_candidates_scored: int
+    sigma_used: float
+    population_cost_min: float
+    population_cost_median: float
+    population_cost_max: float
 
 
 class CMAGeometryOptimizer:
@@ -140,6 +162,7 @@ class CMAGeometryOptimizer:
             self.config._geometry_config(),
         )
         self.codec = self._scorer.codec
+        self._session: _CMASession | None = None
 
     def _coordinates(self, seed: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
         active = np.ones(len(seed), dtype=bool)
@@ -155,13 +178,14 @@ class CMAGeometryOptimizer:
     def _refine(
         self, best: _CandidateScore, notes: tuple[str, ...],
         executor: ProcessPoolExecutor | None,
+        evaluation_limit: int,
     ) -> tuple[_CandidateScore, int, int]:
         scorer = self._scorer
         before = scorer._evaluations
         passes = 0
         for _ in range(self.config.local_refinement_passes):
             neighbors = scorer._local_neighbors(best.vector)
-            remaining = self.config.max_evaluations - scorer._evaluations
+            remaining = evaluation_limit - scorer._evaluations
             selected = []
             seen = set()
             for neighbor in neighbors:
@@ -188,7 +212,21 @@ class CMAGeometryOptimizer:
         self,
         notes: Sequence[str] | None = None,
         progress_callback: Callable[[int, float, int], None] | None = None,
+        *,
+        resume: bool = False,
+        diagnostics_callback: Callable[[CMAGenerationProgress], None] | None = None,
+        resume_sigma: float | None = None,
     ) -> CMAOptimizationResult:
+        if resume_sigma is not None:
+            if (
+                isinstance(resume_sigma, bool)
+                or not isinstance(resume_sigma, Real)
+                or not np.isfinite(resume_sigma)
+                or resume_sigma <= 0
+            ):
+                raise ValueError("resume_sigma must be finite and positive.")
+            if not resume:
+                raise ValueError("resume_sigma requires resume=True.")
         available = list(DEGREE_LABELS)
         if self.config.include_second_register:
             available.extend(note for note in SECOND_REGISTER_FINGERINGS if note not in available)
@@ -198,9 +236,197 @@ class CMAGeometryOptimizer:
         unknown = set(selected_notes) - set(available)
         if unknown:
             raise ValueError(f"Unknown tuning notes: {sorted(unknown)}.")
+        if resume and self._session is not None:
+            if selected_notes != self._session.notes or self.config != self._session.config:
+                raise ValueError("CMA notes or configuration changed; use resume=False to restart.")
 
         started_at = datetime.now(timezone.utc)
         started = perf_counter()
+        scorer = self._scorer
+        resumed = resume and self._session is not None
+        if not resumed:
+            self._session = None
+            self._session = self._start_session(selected_notes)
+        session = self._session
+        assert session is not None
+        if resumed and resume_sigma is not None:
+            session.pending_resume_sigma = float(resume_sigma)
+        baseline, best = session.baseline, session.best
+        seed, start, indices = session.seed, session.start, session.indices
+        strategy, archive = session.strategy, session.archive
+        loaded = session.loaded
+        warm_start_used = session.warm_start_used
+        start_cost = best.cost
+        evaluations_before = scorer._evaluations if resumed else 0
+        evaluation_limit = evaluations_before + self.config.max_evaluations
+        generations_before = session.generations
+        history = []
+        local_passes = local_evaluations = 0
+        completed = 0
+        resume_sigma_applied = None
+        stop_reason = "generation_limit"
+        with ExitStack() as stack:
+            executor = None
+            workers = scorer._worker_count()
+            if workers > 1:
+                executor = stack.enter_context(ProcessPoolExecutor(
+                    max_workers=workers,
+                    initializer=_initialize_worker,
+                    initargs=(
+                        scorer.key_config, scorer.tuning, self.codec.seed_bore,
+                        self.codec.seed_layout, scorer.temperature, scorer.mouthpiece,
+                        scorer.config,
+                    ),
+                ))
+            for generation in range(1, self.config.generations + 1):
+                stops = strategy.stop()
+                if stops:
+                    stop_reason = "cma_stop: " + ", ".join(sorted(stops))
+                    break
+                if session.pending_samples is None and session.pending_resume_sigma is not None:
+                    strategy.sigma = session.pending_resume_sigma
+                    resume_sigma_applied = session.pending_resume_sigma
+                    session.pending_resume_sigma = None
+                if self.config.logbook_directory is not None or diagnostics_callback is not None:
+                    sigma_used = float(strategy.sigma)
+                if self.config.logbook_directory is not None:
+                    coordinate_stds = np.asarray(strategy.stds, dtype=float).copy()
+                samples = session.pending_samples
+                if samples is None:
+                    samples = strategy.ask()
+                    session.pending_samples = samples
+                candidates = []
+                new_keys = set()
+                candidate_keys = []
+                for sample in samples:
+                    candidate = start.copy()
+                    candidate[indices] = sample
+                    candidate = self.codec.repair(candidate)
+                    candidates.append(candidate)
+                    key = scorer._individual_key(candidate)
+                    candidate_keys.append(key)
+                    if key not in scorer._cache:
+                        new_keys.add(key)
+                if scorer._evaluations + len(new_keys) > evaluation_limit:
+                    stop_reason = "evaluation_budget"
+                    break
+                scores = scorer._evaluate_population(candidates, selected_notes, executor)
+                strategy.tell(samples, [score.cost for score in scores])
+                session.pending_samples = None
+                best = min([best, *scores], key=lambda score: score.cost)
+                session.best = best
+                session.generations += 1
+                best, passes, evaluations = self._refine(
+                    best, selected_notes, executor, evaluation_limit
+                )
+                session.best = best
+                local_passes += passes
+                local_evaluations += evaluations
+                completed = generation
+                row = {
+                    "generation": generation, "best_cost": best.cost,
+                    "unique_candidates_scored": scorer._evaluations - evaluations_before,
+                    "total_generation": session.generations,
+                    "total_unique_candidates_scored": scorer._evaluations,
+                    "local_refinement_passes_completed": passes,
+                    "local_refinement_evaluations": evaluations,
+                    "duplicate_candidates": len(candidates) - len(set(candidate_keys)),
+                }
+                if self.config.logbook_directory is not None or diagnostics_callback is not None:
+                    costs = np.asarray([score.cost for score in scores], dtype=float)
+                    population_cost_min = float(np.min(costs))
+                    population_cost_median = float(np.median(costs))
+                    population_cost_max = float(np.max(costs))
+                if self.config.logbook_directory is not None:
+                    row.update({
+                        "sigma_used": sigma_used,
+                        "sigma_next": float(strategy.sigma),
+                        "coordinate_std_min": float(np.min(coordinate_stds)),
+                        "coordinate_std_median": float(np.median(coordinate_stds)),
+                        "coordinate_std_max": float(np.max(coordinate_stds)),
+                        "population_cost_min": population_cost_min,
+                        "population_cost_median": population_cost_median,
+                        "population_cost_max": population_cost_max,
+                        "new_unique_candidates": len(new_keys),
+                        "previously_cached_candidates": sum(
+                            key not in new_keys for key in candidate_keys
+                        ),
+                    })
+                history.append(row)
+                if progress_callback is not None:
+                    progress_callback(generation, best.cost, scorer._evaluations - evaluations_before)
+                if diagnostics_callback is not None:
+                    diagnostics_callback(CMAGenerationProgress(
+                        generation=generation,
+                        total_generation=session.generations,
+                        best_cost=best.cost,
+                        unique_candidates_scored=scorer._evaluations - evaluations_before,
+                        total_unique_candidates_scored=scorer._evaluations,
+                        sigma_used=sigma_used,
+                        population_cost_min=population_cost_min,
+                        population_cost_median=population_cost_median,
+                        population_cost_max=population_cost_max,
+                    ))
+                if scorer._evaluations >= evaluation_limit:
+                    stop_reason = "evaluation_budget"
+                    break
+
+        if archive is not None:
+            archive.merge([
+                (scorer._individual_key(score.vector), (0.0, score.cost))
+                for score in scorer._cache.values()
+            ])
+
+        bore, layout = self.codec.decode(best.vector)
+        root = best.errors.get("Degree_1")
+        result = CMAOptimizationResult(
+            bore=bore, layout=layout, dna=self.codec.physical_dna(best.vector),
+            initial_cost=baseline.cost, final_cost=best.cost,
+            initial_pitch_cost=baseline.pitch_cost, final_pitch_cost=best.pitch_cost,
+            initial_q_reward=baseline.q_reward, final_q_reward=best.q_reward,
+            initial_geometry_penalty=baseline.geometry_penalty,
+            final_geometry_penalty=best.geometry_penalty,
+            initial_cent_errors=baseline.errors, cent_errors=best.errors,
+            initial_relative_cent_errors=baseline.relative_errors,
+            relative_cent_errors=best.relative_errors,
+            initial_q_factors=baseline.q_factors, q_factors=best.q_factors,
+            root_tuning_satisfied=None if root is None else abs(root) <= ROOT_TUNING_TOLERANCE_CENTS,
+            generations=completed, evaluations=scorer._evaluations - evaluations_before,
+            local_refinement_passes_completed=local_passes,
+            local_refinement_evaluations=local_evaluations, stop_reason=stop_reason,
+            winner_archive_path=archive.path if archive is not None else None,
+            archive_candidates_loaded=0 if resumed else len(loaded),
+            warm_start_used=warm_start_used if not resumed else False,
+            resumed=resumed, total_generations=session.generations,
+            total_evaluations=scorer._evaluations,
+            resume_sigma_requested=resume_sigma,
+            resume_sigma_applied=resume_sigma_applied,
+            resume_sigma_pending=session.pending_resume_sigma,
+        )
+        if self.config.logbook_directory is not None:
+            result_data = asdict(result)
+            del result_data["logbook_path"]
+            result.logbook_path = _write_run_log(Path(self.config.logbook_directory), {
+                "schema_version": 4, "algorithm": "cma-es",
+                "genome_representation": "bounded_radius_seed_centered_normalized",
+                "started_at_utc": started_at.isoformat(),
+                "elapsed_seconds": perf_counter() - started,
+                "config": asdict(self.config), "notes": selected_notes,
+                "seed_genome": seed, "generation_history": history,
+                "search_start_cost": start_cost,
+                "resumed": resumed,
+                "generations_before": generations_before,
+                "evaluations_before": evaluations_before,
+                "archive": {
+                    "path": archive.path if archive is not None else None,
+                    "context": archive.context if archive is not None else None,
+                    "loaded_genomes": [] if resumed else [score.vector for score in loaded],
+                },
+                "result": result_data,
+            })
+        return result
+
+    def _start_session(self, selected_notes: tuple[str, ...]) -> _CMASession:
         scorer = self._scorer
         scorer._cache.clear()
         scorer._evaluations = 0
@@ -229,8 +455,7 @@ class CMAGeometryOptimizer:
                 best = score
         warm_start_used = best.cost < baseline.cost
         start = best.vector.copy()
-        start_cost = best.cost
-        indices, units, stds = self._coordinates(seed)
+        indices, _, stds = self._coordinates(seed)
         bounded = np.isin(indices, self.codec.radius_indices())
         lower = np.where(bounded, 0.0, -np.inf)
         upper = np.where(bounded, 1.0, np.inf)
@@ -247,126 +472,25 @@ class CMAGeometryOptimizer:
                 "verb_log": 0,
             },
         )
-        history = []
-        local_passes = local_evaluations = 0
-        completed = 0
-        stop_reason = "generation_limit"
-        with ExitStack() as stack:
-            executor = None
-            workers = scorer._worker_count()
-            if workers > 1:
-                executor = stack.enter_context(ProcessPoolExecutor(
-                    max_workers=workers,
-                    initializer=_initialize_worker,
-                    initargs=(
-                        scorer.key_config, scorer.tuning, self.codec.seed_bore,
-                        self.codec.seed_layout, scorer.temperature, scorer.mouthpiece,
-                        scorer.config,
-                    ),
-                ))
-            for generation in range(1, self.config.generations + 1):
-                stops = strategy.stop()
-                if stops:
-                    stop_reason = "cma_stop: " + ", ".join(sorted(stops))
-                    break
-                if self.config.logbook_directory is not None:
-                    sigma_used = float(strategy.sigma)
-                    coordinate_stds = np.asarray(strategy.stds, dtype=float).copy()
-                samples = strategy.ask()
-                candidates = []
-                new_keys = set()
-                candidate_keys = []
-                for sample in samples:
-                    candidate = start.copy()
-                    candidate[indices] = sample
-                    candidate = self.codec.repair(candidate)
-                    candidates.append(candidate)
-                    key = scorer._individual_key(candidate)
-                    candidate_keys.append(key)
-                    if key not in scorer._cache:
-                        new_keys.add(key)
-                if scorer._evaluations + len(new_keys) > self.config.max_evaluations:
-                    stop_reason = "evaluation_budget"
-                    break
-                scores = scorer._evaluate_population(candidates, selected_notes, executor)
-                strategy.tell(samples, [score.cost for score in scores])
-                best = min([best, *scores], key=lambda score: score.cost)
-                best, passes, evaluations = self._refine(best, selected_notes, executor)
-                local_passes += passes
-                local_evaluations += evaluations
-                completed = generation
-                row = {
-                    "generation": generation, "best_cost": best.cost,
-                    "unique_candidates_scored": scorer._evaluations,
-                    "local_refinement_passes_completed": passes,
-                    "local_refinement_evaluations": evaluations,
-                    "duplicate_candidates": len(candidates) - len(set(candidate_keys)),
-                }
-                if self.config.logbook_directory is not None:
-                    costs = np.asarray([score.cost for score in scores], dtype=float)
-                    row.update({
-                        "sigma_used": sigma_used,
-                        "sigma_next": float(strategy.sigma),
-                        "coordinate_std_min": float(np.min(coordinate_stds)),
-                        "coordinate_std_median": float(np.median(coordinate_stds)),
-                        "coordinate_std_max": float(np.max(coordinate_stds)),
-                        "population_cost_min": float(np.min(costs)),
-                        "population_cost_median": float(np.median(costs)),
-                        "population_cost_max": float(np.max(costs)),
-                        "new_unique_candidates": len(new_keys),
-                        "previously_cached_candidates": sum(
-                            key not in new_keys for key in candidate_keys
-                        ),
-                    })
-                history.append(row)
-                if progress_callback is not None:
-                    progress_callback(generation, best.cost, scorer._evaluations)
-                if scorer._evaluations >= self.config.max_evaluations:
-                    stop_reason = "evaluation_budget"
-                    break
-
-        if archive is not None:
-            archive.merge([
-                (scorer._individual_key(score.vector), (0.0, score.cost))
-                for score in scorer._cache.values()
-            ])
-
-        bore, layout = self.codec.decode(best.vector)
-        root = best.errors.get("Degree_1")
-        result = CMAOptimizationResult(
-            bore=bore, layout=layout, dna=self.codec.physical_dna(best.vector),
-            initial_cost=baseline.cost, final_cost=best.cost,
-            initial_pitch_cost=baseline.pitch_cost, final_pitch_cost=best.pitch_cost,
-            initial_q_reward=baseline.q_reward, final_q_reward=best.q_reward,
-            initial_geometry_penalty=baseline.geometry_penalty,
-            final_geometry_penalty=best.geometry_penalty,
-            initial_cent_errors=baseline.errors, cent_errors=best.errors,
-            initial_relative_cent_errors=baseline.relative_errors,
-            relative_cent_errors=best.relative_errors,
-            initial_q_factors=baseline.q_factors, q_factors=best.q_factors,
-            root_tuning_satisfied=None if root is None else abs(root) <= ROOT_TUNING_TOLERANCE_CENTS,
-            generations=completed, evaluations=scorer._evaluations,
-            local_refinement_passes_completed=local_passes,
-            local_refinement_evaluations=local_evaluations, stop_reason=stop_reason,
-            winner_archive_path=archive.path if archive is not None else None,
-            archive_candidates_loaded=len(loaded), warm_start_used=warm_start_used,
+        return _CMASession(
+            strategy, baseline, best, seed, start, indices, archive, loaded,
+            selected_notes, self.config, warm_start_used,
         )
-        if self.config.logbook_directory is not None:
-            result_data = asdict(result)
-            del result_data["logbook_path"]
-            result.logbook_path = _write_run_log(Path(self.config.logbook_directory), {
-                "schema_version": 3, "algorithm": "cma-es",
-                "genome_representation": "bounded_radius_seed_centered_normalized",
-                "started_at_utc": started_at.isoformat(),
-                "elapsed_seconds": perf_counter() - started,
-                "config": asdict(self.config), "notes": selected_notes,
-                "seed_genome": seed, "generation_history": history,
-                "search_start_cost": start_cost,
-                "archive": {
-                    "path": archive.path if archive is not None else None,
-                    "context": archive.context if archive is not None else None,
-                    "loaded_genomes": [score.vector for score in loaded],
-                },
-                "result": result_data,
-            })
-        return result
+
+
+@dataclass
+class _CMASession:
+    strategy: cma.CMAEvolutionStrategy
+    baseline: _CandidateScore
+    best: _CandidateScore
+    seed: np.ndarray
+    start: np.ndarray
+    indices: np.ndarray
+    archive: WinnerArchive | None
+    loaded: list[_CandidateScore]
+    notes: tuple[str, ...]
+    config: CMAAlgorithmConfig
+    warm_start_used: bool
+    generations: int = 0
+    pending_samples: list[np.ndarray] | None = None
+    pending_resume_sigma: float | None = None
