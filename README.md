@@ -23,7 +23,7 @@ result = pipeline.run_cma_refinement(
 design = pipeline.run_stage_3_undercut_optimization(result.bore, result.layout)
 ```
 
-Stage 2 uses 3 mm chimney heights by default. To fit a seed with a different
+Stage 2 uses 0.9 mm chimney heights by default. To fit a seed with a different
 height, pass `chimney_height_m=0.0022` to `run_stage_2_tonehole_optimization`;
 CMA can subsequently vary the individual chimney heights.
 

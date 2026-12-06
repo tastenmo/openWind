@@ -94,7 +94,7 @@ def test_stage_two_default_chimney_height_is_unchanged():
         TaperedBoreGeometry.cylindrical("test", 0.0065, 0.25),
     )
     layout = optimizer._layout(layout_with_positions([0.1, 0.12, 0.14, 0.15, 0.17, 0.19]).to_vector())
-    assert [hole.chimney_height_m for hole in layout.holes] == pytest.approx([0.003] * 6)
+    assert [hole.chimney_height_m for hole in layout.holes] == pytest.approx([0.0009] * 6)
 
 
 @pytest.mark.parametrize("height", [0.0, -0.001, np.nan, np.inf])
