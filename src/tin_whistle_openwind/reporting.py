@@ -28,7 +28,9 @@ def drilling_chart_rows(
                     else float((hole.position_m - previous_position) * 1000.0)
                 ),
                 "Distance from end (mm)": float((pipe_length_m - hole.position_m) * 1000.0),
-                "Drill diameter (mm)": float(hole.diameter_m * 1000.0),
+                "Drill diameter (mm)": float(2.0 * hole.r_outer_m * 1000.0),
+                "Inner diameter (mm)": float(2.0 * hole.r_inner_m * 1000.0),
+                "Wall thickness (mm)": float(hole.wall_thickness_m * 1000.0),
             }
         )
         previous_position = hole.position_m

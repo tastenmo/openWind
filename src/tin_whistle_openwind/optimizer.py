@@ -17,7 +17,7 @@ from .geometry import (
     HOLES_VALVES_HEADER,
     MouthpieceGeometry,
     TaperedBoreGeometry,
-    UndercutTonehole,
+    ConicalTonehole,
     WhistleGeometryFactory,
     WhistleInstrument,
 )
@@ -31,6 +31,7 @@ MIN_ADJACENT_HOLE_SPACINGS_M = (
 )
 MIN_HOLE_DIAMETER_M = 0.005
 MAX_HOLE_DIAMETER_M = 0.008
+MIN_LAYOUT_OUTER_DIAMETER_M = 0.0045
 MIN_BOTTOM_END_DISTANCE_M = 0.030
 GEOMETRY_TOLERANCE_M = 1e-9
 ROOT_TUNING_TOLERANCE_CENTS = 0.1
@@ -43,19 +44,19 @@ DEFAULT_CHIMNEY_HEIGHT_M = 0.0009
 class ToneholeLayout:
     """External tonehole positions and diameters, ordered from top to bottom."""
 
-    holes: list[UndercutTonehole]
+    holes: list[ConicalTonehole]
 
     @property
     def positions_m(self) -> np.ndarray:
         return np.array([hole.position_m for hole in self.holes], dtype=float)
 
     @property
-    def diameters_m(self) -> np.ndarray:
-        return np.array([hole.diameter_m for hole in self.holes], dtype=float)
+    def outer_diameters_m(self) -> np.ndarray:
+        return np.array([2.0 * hole.r_outer_m for hole in self.holes], dtype=float)
 
     def validate(self, pipe_length_m: float) -> None:
         positions = self.positions_m
-        diameters = self.diameters_m
+        diameters = self.outer_diameters_m
         if len(positions) != 6:
             raise ValueError("A six-hole whistle layout is required.")
         if np.any(np.diff(positions) <= 0):
@@ -65,8 +66,11 @@ class ToneholeLayout:
             < np.asarray(MIN_ADJACENT_HOLE_SPACINGS_M) - GEOMETRY_TOLERANCE_M
         ):
             raise ValueError("Adjacent toneholes within each hand must be at least 18 mm apart.")
-        if np.any((diameters < MIN_HOLE_DIAMETER_M) | (diameters > MAX_HOLE_DIAMETER_M)):
-            raise ValueError("Tonehole diameters must be between 5 and 8 mm.")
+        if np.any(
+            (diameters < MIN_LAYOUT_OUTER_DIAMETER_M - GEOMETRY_TOLERANCE_M)
+            | (diameters > MAX_HOLE_DIAMETER_M + GEOMETRY_TOLERANCE_M)
+        ):
+            raise ValueError("Tonehole outer diameters must be between 4.5 and 8 mm.")
         if pipe_length_m - positions[-1] < MIN_BOTTOM_END_DISTANCE_M - GEOMETRY_TOLERANCE_M:
             raise ValueError("The bottom hole must be at least 30 mm from the pipe end.")
 
@@ -75,7 +79,7 @@ class ToneholeLayout:
         return [HOLES_VALVES_HEADER, *[hole.to_row() for hole in self.holes]]
 
     def to_vector(self) -> np.ndarray:
-        return np.r_[self.positions_m, self.diameters_m]
+        return np.r_[self.positions_m, self.outer_diameters_m]
 
 
 @dataclass
@@ -252,8 +256,8 @@ class InverseToneholeOptimizer:
             rows.append([
                 hole.label,
                 f"~{hole.position_m}",
-                f"~{hole.radius_in_m}",
-                hole.chimney_height_m,
+                f"~{hole.r_inner_m}",
+                hole.wall_thickness_m,
             ])
         return rows
 
@@ -375,7 +379,7 @@ class ToneholeOptimizer:
 
     def _layout(self, vector: np.ndarray) -> ToneholeLayout:
         holes = [
-            UndercutTonehole(
+            ConicalTonehole.cylindrical(
                 ACTIVE_HOLE_LABELS[i], vector[i], vector[i + 6], self.chimney_height_m
             )
             for i in range(len(ACTIVE_HOLE_LABELS))

@@ -1,7 +1,12 @@
-"""Scalar CMA-ES refinement of whistle geometry."""
+"""Scalar CMA-ES optimization of the simplified 22-parameter whistle genome."""
 
 from __future__ import annotations
 
+import json
+import os
+import sys
+import tempfile
+import uuid
 from concurrent.futures import ProcessPoolExecutor
 from contextlib import ExitStack
 from dataclasses import asdict, dataclass
@@ -9,95 +14,85 @@ from datetime import datetime, timezone
 from numbers import Real
 from pathlib import Path
 from time import perf_counter
-from typing import Callable, Sequence
+from typing import Any, Callable, Sequence
 
 import cma
 import numpy as np
 
-from .genetic_optimizer import (
-    GeneticAlgorithmConfig,
-    GeneticGeometryOptimizer,
-    GeometryDNA,
-    _CandidateScore,
-    _initialize_worker,
-    _write_run_log,
+from .genome import (
+    LOWER, N_PARAMETERS, PARAMETER_NAMES, RESOLUTION, UPPER, SimplifiedBoreGenome,
 )
-from .genetic_winners import WinnerArchive
-from .geometry import DEFAULT_DATA_DIR, DEFAULT_TEMPERATURE, MouthpieceGeometry, TaperedBoreGeometry
-from .keys import WhistleKeyConfig
+from .geometry import DEFAULT_TEMPERATURE, MouthpieceGeometry, TaperedBoreGeometry
+from .keys import WhistleKeyConfig, pipe_length_m
 from .optimizer import ROOT_TUNING_TOLERANCE_CENTS, ToneholeLayout
+from .scoring import CandidateScore, GeometryScorer, vector_key
 from .tuning import DEGREE_LABELS, SECOND_REGISTER_FINGERINGS, TuningProfile
+
+LOCAL_STEP = RESOLUTION / (UPPER - LOWER)
 
 
 @dataclass(frozen=True)
 class CMAAlgorithmConfig:
-    """Controls scalar CMA-ES and optional normalized-coordinate local refinement."""
+    """Search, geometry-constant, penalty and scoring settings for the CMA-ES run."""
 
     population_size: int = 20
     generations: int = 100
     max_evaluations: int = 3000
-    sigma: float = 1.0
+    sigma: float = 0.2
     random_seed: int | None = None
-    bore_radius_variation_fraction: float = 0.20
+    workers: int | None = None
+    local_refinement_passes: int = 0
+    logbook_directory: Path | str | None = None
+    r_mouthpiece_m: float = 0.0065
+    r_min_m: float = 0.0040
+    l_endhole_m: float = 0.020
+    wall_thickness_m: float = 0.0027
+    min_hole_spacing_m: float = 0.018
+    min_foot_clearance_m: float = 0.030
+    target_max_d_out_m: float = 0.0060
+    d_out_penalty_weight: float = 5.0
     include_second_register: bool = True
-    optimize_endhole: bool = True
-    optimize_bevel: bool | None = None
-    independent_hole_geometry: bool | None = None
-    max_outer_diameter_m: float = 0.018
-    minimum_wall_m: float = 0.0009
     q_reward_weight: float = 1.0
     q_reward_scale: float = 40.0
-    workers: int | None = None
-    local_refinement_passes: int = 3
-    logbook_directory: Path | str | None = None
-    winner_directory: Path | str | None = DEFAULT_DATA_DIR / "cma-winners"
+    root_relative_q: bool = True
 
     def __post_init__(self) -> None:
-        if (
-            not isinstance(self.max_evaluations, int)
-            or isinstance(self.max_evaluations, bool)
-            or self.max_evaluations < 1
-        ):
-            raise ValueError("max_evaluations must be a positive integer.")
+        for name in ("population_size", "generations", "max_evaluations"):
+            value = getattr(self, name)
+            if not isinstance(value, int) or isinstance(value, bool) or value < 1:
+                raise ValueError(f"{name} must be a positive integer.")
         if not np.isfinite(self.sigma) or self.sigma <= 0:
             raise ValueError("sigma must be finite and positive.")
-        self._geometry_config()
-
-    def _geometry_config(self) -> GeneticAlgorithmConfig:
-        return GeneticAlgorithmConfig(
-            population_size=self.population_size,
-            generations=self.generations,
-            elite_count=1,
-            random_seed=self.random_seed,
-            bore_radius_variation_fraction=self.bore_radius_variation_fraction,
-            retune_closed_root=False,
-            root_relative_q=True,
-            include_second_register=self.include_second_register,
-            optimize_endhole=self.optimize_endhole,
-            optimize_bevel=self.optimize_bevel,
-            independent_hole_geometry=self.independent_hole_geometry,
-            max_outer_diameter_m=self.max_outer_diameter_m,
-            minimum_wall_m=self.minimum_wall_m,
-            q_reward_weight=self.q_reward_weight,
-            q_reward_scale=self.q_reward_scale,
-            workers=self.workers,
-            winner_directory=self.winner_directory,
-            logbook_directory=self.logbook_directory,
-            local_refinement_passes=self.local_refinement_passes,
-        )
+        if (
+            not isinstance(self.local_refinement_passes, int)
+            or self.local_refinement_passes < 0
+        ):
+            raise ValueError("local_refinement_passes must be a non-negative integer.")
+        if self.workers is not None and self.workers < 1:
+            raise ValueError("workers must be positive.")
+        if not np.isfinite(self.q_reward_weight) or self.q_reward_weight < 0:
+            raise ValueError("q_reward_weight must be finite and non-negative.")
+        if not np.isfinite(self.q_reward_scale) or self.q_reward_scale <= 0:
+            raise ValueError("q_reward_scale must be finite and positive.")
+        if self.d_out_penalty_weight < 0:
+            raise ValueError("d_out_penalty_weight must be non-negative.")
 
 
 @dataclass
 class CMAOptimizationResult:
     bore: TaperedBoreGeometry
     layout: ToneholeLayout
-    dna: GeometryDNA
+    vector: np.ndarray
+    parameters: dict[str, float]
+    x_split_m: float
     initial_cost: float
     final_cost: float
-    initial_pitch_cost: float | None
-    final_pitch_cost: float | None
+    initial_pitch_cost: float
+    final_pitch_cost: float
     initial_q_reward: float
     final_q_reward: float
+    initial_d_out_penalty: float
+    final_d_out_penalty: float
     initial_geometry_penalty: float
     final_geometry_penalty: float
     initial_cent_errors: dict[str, float]
@@ -113,9 +108,6 @@ class CMAOptimizationResult:
     local_refinement_evaluations: int
     stop_reason: str
     logbook_path: Path | None = None
-    winner_archive_path: Path | None = None
-    archive_candidates_loaded: int = 0
-    warm_start_used: bool = False
     resumed: bool = False
     total_generations: int = 0
     total_evaluations: int = 0
@@ -143,70 +135,182 @@ class CMAGenerationProgress:
     population_cost_max: float
 
 
+def _json_value(value: Any) -> Any:
+    if isinstance(value, Path):
+        return str(value)
+    if isinstance(value, np.ndarray):
+        return value.tolist()
+    if isinstance(value, np.generic):
+        return value.item()
+    raise TypeError(f"Cannot serialize {type(value).__name__} in CMA run log.")
+
+
+def _write_run_log(directory: Path, payload: dict[str, Any]) -> Path:
+    serialized = json.dumps(payload, default=_json_value, indent=2, allow_nan=False)
+    directory.mkdir(parents=True, exist_ok=True)
+    path = directory / f"{uuid.uuid4().hex}.json"
+    temporary: str | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w", encoding="utf-8", dir=directory,
+            prefix=".cma-run-", suffix=".tmp", delete=False,
+        ) as file:
+            temporary = file.name
+            file.write(serialized)
+            file.write("\n")
+        os.replace(temporary, path)
+    finally:
+        if temporary is not None and os.path.exists(temporary):
+            os.unlink(temporary)
+    return path
+
+
+_worker_scorer: GeometryScorer | None = None
+
+
+def _initialize_worker(
+    key_config: WhistleKeyConfig, tuning: TuningProfile,
+    mouthpiece: MouthpieceGeometry | None, config: CMAAlgorithmConfig, temperature: float,
+) -> None:
+    global _worker_scorer
+    _worker_scorer = GeometryScorer(key_config, tuning, mouthpiece, config, temperature)
+
+
+def _score_in_worker(task: tuple[np.ndarray, tuple[str, ...]]) -> CandidateScore:
+    if _worker_scorer is None:
+        raise RuntimeError("CMA worker is not initialized.")
+    vector, notes = task
+    return _worker_scorer.score(vector, notes)
+
+
+@dataclass
+class _CMASession:
+    strategy: cma.CMAEvolutionStrategy
+    baseline: CandidateScore
+    best: CandidateScore
+    seed: np.ndarray
+    notes: tuple[str, ...]
+    config: CMAAlgorithmConfig
+    generations: int = 0
+    pending_samples: list[np.ndarray] | None = None
+    pending_resume_sigma: float | None = None
+
+
 class CMAGeometryOptimizer:
-    """Minimize root-relative pitch/Q cost over normalized, penalized geometry."""
+    """Minimize root-relative pitch/Q cost plus soft penalties over the 22-parameter genome."""
 
     def __init__(
         self,
         key_config: WhistleKeyConfig,
         tuning: TuningProfile,
-        bore: TaperedBoreGeometry,
-        layout: ToneholeLayout,
-        temperature: float = DEFAULT_TEMPERATURE,
         mouthpiece: MouthpieceGeometry | None = None,
         config: CMAAlgorithmConfig | None = None,
+        temperature: float = DEFAULT_TEMPERATURE,
+        seed_vector: np.ndarray | None = None,
     ) -> None:
         self.config = config or CMAAlgorithmConfig()
-        self._scorer = GeneticGeometryOptimizer(
-            key_config, tuning, bore, layout, temperature, mouthpiece,
-            self.config._geometry_config(),
-        )
-        self.codec = self._scorer.codec
+        self._scorer = GeometryScorer(key_config, tuning, mouthpiece, self.config, temperature)
+        self.genome: SimplifiedBoreGenome = self._scorer.genome
+        if seed_vector is None:
+            seed_vector = self.genome.default_vector(pipe_length_m(key_config))
+        elif len(seed_vector) != N_PARAMETERS:
+            raise ValueError(f"seed_vector must have {N_PARAMETERS} entries.")
+        self.seed_vector = self.genome.repair(np.asarray(seed_vector, dtype=float))
         self._session: _CMASession | None = None
 
-    def _coordinates(self, seed: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-        active = np.ones(len(seed), dtype=bool)
-        if self.config.bore_radius_variation_fraction == 0:
-            active[7:13] = False
-            if self.config.optimize_endhole:
-                active[-1] = False
-        units = np.ones(len(seed))
-        stds = np.ones(len(seed))
-        stds[self.codec.radius_indices()] = self.codec.radius_search_scales()
-        return np.flatnonzero(active), units, stds[active]
+    def seed_from_geometry(self, bore: TaperedBoreGeometry, layout: ToneholeLayout) -> None:
+        """Seed the search from an existing bore and six-hole layout."""
+        self.seed_vector = self.genome.repair(self.genome.from_geometry(bore, layout))
+
+    def _worker_count(self) -> int:
+        if self.config.workers is None:
+            available = getattr(os, "process_cpu_count", os.cpu_count)() or 1
+            workers = max(1, available - 1)
+        else:
+            workers = self.config.workers
+        limit = 61 if sys.platform == "win32" else self.config.population_size
+        return min(workers, self.config.population_size, limit)
+
+    def _evaluate_population(
+        self, population: Sequence[np.ndarray], notes: tuple[str, ...],
+        executor: ProcessPoolExecutor | None,
+    ) -> list[CandidateScore]:
+        scorer = self._scorer
+        if executor is None:
+            return [scorer.evaluate(candidate, notes) for candidate in population]
+        keys = []
+        uncached: dict[tuple[float, ...], np.ndarray] = {}
+        for candidate in population:
+            candidate = self.genome.repair(candidate)
+            key = vector_key(candidate)
+            keys.append(key)
+            if key not in scorer.cache:
+                uncached[key] = candidate
+        results = executor.map(_score_in_worker, ((c, notes) for c in uncached.values()))
+        for key, result in zip(uncached, results):
+            scorer.cache[key] = result
+            scorer.evaluations += 1
+        return [scorer.cache[key] for key in keys]
+
+    def _neighbors(self, vector: np.ndarray) -> list[np.ndarray]:
+        neighbors: dict[tuple[float, ...], np.ndarray] = {}
+        own_key = vector_key(vector)
+        for index in range(N_PARAMETERS):
+            for direction in (-1, 1):
+                proposal = vector.copy()
+                proposal[index] += direction * LOCAL_STEP[index]
+                repaired = self.genome.repair(proposal)
+                key = vector_key(repaired)
+                if key != own_key:
+                    neighbors[key] = repaired
+        return list(neighbors.values())
 
     def _refine(
-        self, best: _CandidateScore, notes: tuple[str, ...],
-        executor: ProcessPoolExecutor | None,
-        evaluation_limit: int,
-    ) -> tuple[_CandidateScore, int, int]:
+        self, best: CandidateScore, notes: tuple[str, ...],
+        executor: ProcessPoolExecutor | None, passes: int, evaluation_limit: float,
+    ) -> tuple[CandidateScore, int, int]:
+        """Greedy grid-neighbor passes; returns the best score, passes run and evaluations."""
         scorer = self._scorer
-        before = scorer._evaluations
-        passes = 0
-        for _ in range(self.config.local_refinement_passes):
-            neighbors = scorer._local_neighbors(best.vector)
-            remaining = evaluation_limit - scorer._evaluations
+        before = scorer.evaluations
+        completed = 0
+        for _ in range(passes):
+            remaining = evaluation_limit - scorer.evaluations
             selected = []
-            seen = set()
-            for neighbor in neighbors:
-                key = scorer._individual_key(neighbor)
-                if key in seen:
-                    continue
-                if key not in scorer._cache:
+            for neighbor in self._neighbors(best.vector):
+                if vector_key(neighbor) not in scorer.cache:
                     if remaining <= 0:
                         continue
                     remaining -= 1
                 selected.append(neighbor)
-                seen.add(key)
             if not selected:
                 break
-            passes += 1
-            scores = scorer._evaluate_population(selected, notes, executor)
-            candidate = min(scores, key=lambda score: score.cost)
+            completed += 1
+            candidate = min(
+                self._evaluate_population(selected, notes, executor), key=lambda s: s.cost
+            )
             if candidate.cost >= best.cost:
                 break
             best = candidate
-        return best, passes, scorer._evaluations - before
+        return best, completed, scorer.evaluations - before
+
+    def _start_session(self, notes: tuple[str, ...]) -> _CMASession:
+        scorer = self._scorer
+        scorer.cache.clear()
+        scorer.evaluations = 0
+        baseline = scorer.evaluate(self.seed_vector, notes)
+        rng = np.random.default_rng(self.config.random_seed)
+        strategy = cma.CMAEvolutionStrategy(
+            self.seed_vector, self.config.sigma,
+            {
+                "popsize": self.config.population_size,
+                "bounds": [0.0, 1.0],
+                "randn": lambda *shape: rng.standard_normal(shape),
+                "seed": np.nan,
+                "verbose": -9,
+                "verb_log": 0,
+            },
+        )
+        return _CMASession(strategy, baseline, baseline, self.seed_vector, notes, self.config)
 
     def optimize(
         self,
@@ -245,19 +349,14 @@ class CMAGeometryOptimizer:
         scorer = self._scorer
         resumed = resume and self._session is not None
         if not resumed:
-            self._session = None
             self._session = self._start_session(selected_notes)
         session = self._session
         assert session is not None
         if resumed and resume_sigma is not None:
             session.pending_resume_sigma = float(resume_sigma)
-        baseline, best = session.baseline, session.best
-        seed, start, indices = session.seed, session.start, session.indices
-        strategy, archive = session.strategy, session.archive
-        loaded = session.loaded
-        warm_start_used = session.warm_start_used
-        start_cost = best.cost
-        evaluations_before = scorer._evaluations if resumed else 0
+        baseline, strategy = session.baseline, session.strategy
+        start_cost = session.best.cost
+        evaluations_before = scorer.evaluations if resumed else 0
         evaluation_limit = evaluations_before + self.config.max_evaluations
         generations_before = session.generations
         history = []
@@ -265,17 +364,17 @@ class CMAGeometryOptimizer:
         completed = 0
         resume_sigma_applied = None
         stop_reason = "generation_limit"
+        diagnostics = self.config.logbook_directory is not None or diagnostics_callback is not None
         with ExitStack() as stack:
             executor = None
-            workers = scorer._worker_count()
+            workers = self._worker_count()
             if workers > 1:
                 executor = stack.enter_context(ProcessPoolExecutor(
                     max_workers=workers,
                     initializer=_initialize_worker,
                     initargs=(
-                        scorer.key_config, scorer.tuning, self.codec.seed_bore,
-                        self.codec.seed_layout, scorer.temperature, scorer.mouthpiece,
-                        scorer.config,
+                        scorer.key_config, scorer.tuning, scorer.mouthpiece,
+                        self.config, scorer.temperature,
                     ),
                 ))
             for generation in range(1, self.config.generations + 1):
@@ -287,103 +386,83 @@ class CMAGeometryOptimizer:
                     strategy.sigma = session.pending_resume_sigma
                     resume_sigma_applied = session.pending_resume_sigma
                     session.pending_resume_sigma = None
-                if self.config.logbook_directory is not None or diagnostics_callback is not None:
-                    sigma_used = float(strategy.sigma)
-                if self.config.logbook_directory is not None:
-                    coordinate_stds = np.asarray(strategy.stds, dtype=float).copy()
+                sigma_used = float(strategy.sigma)
                 samples = session.pending_samples
                 if samples is None:
                     samples = strategy.ask()
                     session.pending_samples = samples
-                candidates = []
-                new_keys = set()
-                candidate_keys = []
-                for sample in samples:
-                    candidate = start.copy()
-                    candidate[indices] = sample
-                    candidate = self.codec.repair(candidate)
-                    candidates.append(candidate)
-                    key = scorer._individual_key(candidate)
-                    candidate_keys.append(key)
-                    if key not in scorer._cache:
-                        new_keys.add(key)
-                if scorer._evaluations + len(new_keys) > evaluation_limit:
+                candidates = [self.genome.repair(sample) for sample in samples]
+                candidate_keys = [vector_key(candidate) for candidate in candidates]
+                new_keys = {key for key in candidate_keys if key not in scorer.cache}
+                if scorer.evaluations + len(new_keys) > evaluation_limit:
                     stop_reason = "evaluation_budget"
                     break
-                scores = scorer._evaluate_population(candidates, selected_notes, executor)
+                scores = self._evaluate_population(candidates, selected_notes, executor)
                 strategy.tell(samples, [score.cost for score in scores])
                 session.pending_samples = None
-                best = min([best, *scores], key=lambda score: score.cost)
-                session.best = best
+                session.best = min([session.best, *scores], key=lambda score: score.cost)
                 session.generations += 1
-                best, passes, evaluations = self._refine(
-                    best, selected_notes, executor, evaluation_limit
+                session.best, passes, evaluations = self._refine(
+                    session.best, selected_notes, executor,
+                    self.config.local_refinement_passes, evaluation_limit,
                 )
-                session.best = best
                 local_passes += passes
                 local_evaluations += evaluations
                 completed = generation
+                unique = scorer.evaluations - evaluations_before
                 row = {
-                    "generation": generation, "best_cost": best.cost,
-                    "unique_candidates_scored": scorer._evaluations - evaluations_before,
+                    "generation": generation, "best_cost": session.best.cost,
+                    "unique_candidates_scored": unique,
                     "total_generation": session.generations,
-                    "total_unique_candidates_scored": scorer._evaluations,
+                    "total_unique_candidates_scored": scorer.evaluations,
                     "local_refinement_passes_completed": passes,
                     "local_refinement_evaluations": evaluations,
                     "duplicate_candidates": len(candidates) - len(set(candidate_keys)),
                 }
-                if self.config.logbook_directory is not None or diagnostics_callback is not None:
+                if diagnostics:
                     costs = np.asarray([score.cost for score in scores], dtype=float)
-                    population_cost_min = float(np.min(costs))
-                    population_cost_median = float(np.median(costs))
-                    population_cost_max = float(np.max(costs))
-                if self.config.logbook_directory is not None:
                     row.update({
-                        "sigma_used": sigma_used,
-                        "sigma_next": float(strategy.sigma),
-                        "coordinate_std_min": float(np.min(coordinate_stds)),
-                        "coordinate_std_median": float(np.median(coordinate_stds)),
-                        "coordinate_std_max": float(np.max(coordinate_stds)),
-                        "population_cost_min": population_cost_min,
-                        "population_cost_median": population_cost_median,
-                        "population_cost_max": population_cost_max,
+                        "sigma_used": sigma_used, "sigma_next": float(strategy.sigma),
+                        "population_cost_min": float(np.min(costs)),
+                        "population_cost_median": float(np.median(costs)),
+                        "population_cost_max": float(np.max(costs)),
                         "new_unique_candidates": len(new_keys),
-                        "previously_cached_candidates": sum(
-                            key not in new_keys for key in candidate_keys
-                        ),
                     })
                 history.append(row)
                 if progress_callback is not None:
-                    progress_callback(generation, best.cost, scorer._evaluations - evaluations_before)
+                    progress_callback(generation, session.best.cost, unique)
                 if diagnostics_callback is not None:
                     diagnostics_callback(CMAGenerationProgress(
-                        generation=generation,
-                        total_generation=session.generations,
-                        best_cost=best.cost,
-                        unique_candidates_scored=scorer._evaluations - evaluations_before,
-                        total_unique_candidates_scored=scorer._evaluations,
+                        generation=generation, total_generation=session.generations,
+                        best_cost=session.best.cost, unique_candidates_scored=unique,
+                        total_unique_candidates_scored=scorer.evaluations,
                         sigma_used=sigma_used,
-                        population_cost_min=population_cost_min,
-                        population_cost_median=population_cost_median,
-                        population_cost_max=population_cost_max,
+                        population_cost_min=row["population_cost_min"],
+                        population_cost_median=row["population_cost_median"],
+                        population_cost_max=row["population_cost_max"],
                     ))
-                if scorer._evaluations >= evaluation_limit:
+                if scorer.evaluations >= evaluation_limit:
                     stop_reason = "evaluation_budget"
                     break
 
-        if archive is not None:
-            archive.merge([
-                (scorer._individual_key(score.vector), (0.0, score.cost))
-                for score in scorer._cache.values()
-            ])
+            # One final grid-neighbor polish pass on the best vector.
+            session.best, polish_passes, polish_evaluations = self._refine(
+                session.best, selected_notes, executor, 1, float("inf")
+            )
+            local_passes += polish_passes
+            local_evaluations += polish_evaluations
 
-        bore, layout = self.codec.decode(best.vector)
+        best = session.best
+        decoded = self.genome.decode(best.vector)
         root = best.errors.get("Degree_1")
         result = CMAOptimizationResult(
-            bore=bore, layout=layout, dna=self.codec.physical_dna(best.vector),
+            bore=decoded.bore, layout=decoded.layout, vector=best.vector.copy(),
+            parameters=dict(zip(PARAMETER_NAMES, self.genome.physical(best.vector).tolist())),
+            x_split_m=decoded.x_split_m,
             initial_cost=baseline.cost, final_cost=best.cost,
             initial_pitch_cost=baseline.pitch_cost, final_pitch_cost=best.pitch_cost,
             initial_q_reward=baseline.q_reward, final_q_reward=best.q_reward,
+            initial_d_out_penalty=baseline.d_out_penalty, final_d_out_penalty=best.d_out_penalty,
             initial_geometry_penalty=baseline.geometry_penalty,
             final_geometry_penalty=best.geometry_penalty,
             initial_cent_errors=baseline.errors, cent_errors=best.errors,
@@ -391,106 +470,49 @@ class CMAGeometryOptimizer:
             relative_cent_errors=best.relative_errors,
             initial_q_factors=baseline.q_factors, q_factors=best.q_factors,
             root_tuning_satisfied=None if root is None else abs(root) <= ROOT_TUNING_TOLERANCE_CENTS,
-            generations=completed, evaluations=scorer._evaluations - evaluations_before,
+            generations=completed, evaluations=scorer.evaluations - evaluations_before,
             local_refinement_passes_completed=local_passes,
             local_refinement_evaluations=local_evaluations, stop_reason=stop_reason,
-            winner_archive_path=archive.path if archive is not None else None,
-            archive_candidates_loaded=0 if resumed else len(loaded),
-            warm_start_used=warm_start_used if not resumed else False,
             resumed=resumed, total_generations=session.generations,
-            total_evaluations=scorer._evaluations,
-            resume_sigma_requested=resume_sigma,
-            resume_sigma_applied=resume_sigma_applied,
+            total_evaluations=scorer.evaluations,
+            resume_sigma_requested=resume_sigma, resume_sigma_applied=resume_sigma_applied,
             resume_sigma_pending=session.pending_resume_sigma,
         )
         if self.config.logbook_directory is not None:
-            result_data = asdict(result)
-            del result_data["logbook_path"]
-            result.logbook_path = _write_run_log(Path(self.config.logbook_directory), {
-                "schema_version": 4, "algorithm": "cma-es",
-                "genome_representation": "bounded_radius_seed_centered_normalized",
-                "started_at_utc": started_at.isoformat(),
-                "elapsed_seconds": perf_counter() - started,
-                "config": asdict(self.config), "notes": selected_notes,
-                "seed_genome": seed, "generation_history": history,
-                "search_start_cost": start_cost,
-                "resumed": resumed,
-                "generations_before": generations_before,
-                "evaluations_before": evaluations_before,
-                "archive": {
-                    "path": archive.path if archive is not None else None,
-                    "context": archive.context if archive is not None else None,
-                    "loaded_genomes": [] if resumed else [score.vector for score in loaded],
-                },
-                "result": result_data,
-            })
+            result.logbook_path = _write_run_log(
+                Path(self.config.logbook_directory),
+                self._log_payload(
+                    result, decoded, selected_notes, history, started_at,
+                    perf_counter() - started, start_cost, generations_before, evaluations_before,
+                ),
+            )
         return result
 
-    def _start_session(self, selected_notes: tuple[str, ...]) -> _CMASession:
-        scorer = self._scorer
-        scorer._cache.clear()
-        scorer._evaluations = 0
-        seed = self.codec.from_geometry()
-        baseline = scorer._evaluate(seed, selected_notes)
-        best = baseline
-        archive = None
-        saved = []
-        if self.config.winner_directory is not None:
-            context = scorer._archive_context(selected_notes)
-            context["selection_mode"] = "cma-es"
-            archive = WinnerArchive(Path(self.config.winner_directory), context)
-            saved = archive.load()
-            if any(len(genome) != len(seed) for genome in saved):
-                raise ValueError(f"Invalid genome length in CMA winner archive: {archive.path}")
-
-        loaded = []
-        for genome in saved:
-            candidate = self.codec.repair(np.asarray(genome, dtype=float))
-            key = scorer._individual_key(candidate)
-            if key not in scorer._cache and scorer._evaluations >= self.config.max_evaluations:
-                continue
-            score = scorer._evaluate(candidate, selected_notes)
-            loaded.append(score)
-            if score.cost < best.cost:
-                best = score
-        warm_start_used = best.cost < baseline.cost
-        start = best.vector.copy()
-        indices, _, stds = self._coordinates(seed)
-        bounded = np.isin(indices, self.codec.radius_indices())
-        lower = np.where(bounded, 0.0, -np.inf)
-        upper = np.where(bounded, 1.0, np.inf)
-        rng = np.random.default_rng(self.config.random_seed)
-        strategy = cma.CMAEvolutionStrategy(
-            start[indices], self.config.sigma,
-            {
-                "popsize": self.config.population_size,
-                "CMA_stds": stds,
-                "bounds": [lower, upper],
-                "randn": lambda *shape: rng.standard_normal(shape),
-                "seed": np.nan,
-                "verbose": -9,
-                "verb_log": 0,
-            },
-        )
-        return _CMASession(
-            strategy, baseline, best, seed, start, indices, archive, loaded,
-            selected_notes, self.config, warm_start_used,
-        )
-
-
-@dataclass
-class _CMASession:
-    strategy: cma.CMAEvolutionStrategy
-    baseline: _CandidateScore
-    best: _CandidateScore
-    seed: np.ndarray
-    start: np.ndarray
-    indices: np.ndarray
-    archive: WinnerArchive | None
-    loaded: list[_CandidateScore]
-    notes: tuple[str, ...]
-    config: CMAAlgorithmConfig
-    warm_start_used: bool
-    generations: int = 0
-    pending_samples: list[np.ndarray] | None = None
-    pending_resume_sigma: float | None = None
+    def _log_payload(
+        self, result: CMAOptimizationResult, decoded, notes, history, started_at,
+        elapsed, start_cost, generations_before, evaluations_before,
+    ) -> dict[str, Any]:
+        result_data = asdict(result)
+        del result_data["logbook_path"], result_data["bore"], result_data["layout"]
+        return {
+            "schema_version": 5, "algorithm": "cma-es",
+            "genome": "simplified_3_segment_conical_tonehole_22",
+            "started_at_utc": started_at.isoformat(), "elapsed_seconds": elapsed,
+            "config": asdict(self.config), "notes": notes,
+            "seed_vector": self.seed_vector, "generation_history": history,
+            "search_start_cost": start_cost, "resumed": result.resumed,
+            "generations_before": generations_before,
+            "evaluations_before": evaluations_before,
+            "x_split_m": decoded.x_split_m,
+            "d_out_penalty": decoded.d_out_penalty,
+            "geometry_penalty": decoded.geometry_penalty,
+            "bore_nodes": [list(point) for point in decoded.bore.segments],
+            "holes": [
+                {
+                    "label": hole.label, "x_m": hole.position_m, "r_outer_m": hole.r_outer_m,
+                    "r_inner_m": hole.r_inner_m, "wall_thickness_m": hole.wall_thickness_m,
+                }
+                for hole in decoded.layout.holes
+            ],
+            "result": result_data,
+        }

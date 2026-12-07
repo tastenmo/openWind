@@ -2,12 +2,12 @@ from .geometry import (
 	MouthpieceGeometry,
 	PipeGeometry,
 	TaperedBoreGeometry,
-	UndercutTonehole,
+	ConicalTonehole,
 	WhistleGeometryFactory,
 	WhistleInstrument,
 )
 from .cma_optimizer import CMAAlgorithmConfig, CMAGenerationProgress, CMAGeometryOptimizer, CMAOptimizationResult
-from .genetic_optimizer import GeometryDNA
+from .genome import SimplifiedBoreGenome
 from .keys import SUPPORTED_KEYS, WhistleKeyConfig
 from .pipeline import FinalWhistleDesign, WhistleDesignPipeline
 from .optimizer import InverseToneholeOptimizationResult, InverseToneholeOptimizer
@@ -19,13 +19,13 @@ from .tuning import (
 )
 
 __all__ = [
+	"ConicalTonehole",
 	"EQUAL_TEMPERAMENT",
 	"FinalWhistleDesign",
 	"CMAAlgorithmConfig",
 	"CMAGenerationProgress",
 	"CMAGeometryOptimizer",
 	"CMAOptimizationResult",
-	"GeometryDNA",
 	"IRISH_FOLK_HYBRID",
 	"InverseToneholeOptimizationResult",
 	"InverseToneholeOptimizer",
@@ -33,9 +33,9 @@ __all__ = [
 	"MouthpieceGeometry",
 	"PipeGeometry",
 	"SUPPORTED_KEYS",
+	"SimplifiedBoreGenome",
 	"TaperedBoreGeometry",
 	"TuningProfile",
-	"UndercutTonehole",
 	"WhistleDesignPipeline",
 	"WhistleGeometryFactory",
 	"WhistleInstrument",

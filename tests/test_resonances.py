@@ -4,7 +4,7 @@ import pytest
 
 matplotlib.use("Agg")
 
-from tin_whistle_openwind.geometry import MouthpieceGeometry, TaperedBoreGeometry, UndercutTonehole
+from tin_whistle_openwind.geometry import MouthpieceGeometry, TaperedBoreGeometry, ConicalTonehole
 from tin_whistle_openwind.optimizer import ACTIVE_HOLE_LABELS, ToneholeLayout
 from tin_whistle_openwind.resonances import (
     compare_fingering_resonances,
@@ -88,7 +88,7 @@ def test_comparison_covers_all_grips_and_both_quantities(monkeypatch):
 
     monkeypatch.setattr("tin_whistle_openwind.resonances.OpenWInDToneholeModel.impedance", impedance)
     layout = ToneholeLayout([
-        UndercutTonehole(label, 0.1 + i * 0.02, 0.006, 0.003)
+        ConicalTonehole.cylindrical(label, 0.1 + i * 0.02, 0.006, 0.003)
         for i, label in enumerate(ACTIVE_HOLE_LABELS)
     ])
     mouthpiece = MouthpieceGeometry.load("MouthpieceDN16V2")

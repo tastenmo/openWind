@@ -9,7 +9,7 @@
         0.0070999999999999995
       ],
       [
-        0.2411581587165985,
+        0.2169030092479889,
         0.0070999999999999995
       ]
     ]
@@ -17,50 +17,49 @@
   "holes": [
     {
       "label": "L1",
-      "position_m": 0.09912209737795546,
-      "diameter_m": 0.007371852398597566,
-      "chimney_height_m": 0.003,
-      "bevel_deg": 0.0
+      "position_m": 0.07230181228073845,
+      "r_outer_m": 0.0029238096029866904,
+      "r_inner_m": 0.0029238096029866904,
+      "wall_thickness_m": 0.0009
     },
     {
       "label": "L2",
-      "position_m": 0.11722209737795547,
-      "diameter_m": 0.007411032848976287,
-      "chimney_height_m": 0.003,
-      "bevel_deg": 0.0
+      "position_m": 0.09040181228073847,
+      "r_outer_m": 0.0029966889498011695,
+      "r_inner_m": 0.0029966889498011695,
+      "wall_thickness_m": 0.0009
     },
     {
       "label": "L3",
-      "position_m": 0.13532209737795545,
-      "diameter_m": 0.007099600039579387,
-      "chimney_height_m": 0.003,
-      "bevel_deg": 0.0
+      "position_m": 0.10850181228073846,
+      "r_outer_m": 0.002757163863913092,
+      "r_inner_m": 0.002757163863913092,
+      "wall_thickness_m": 0.0009
     },
     {
       "label": "R1",
-      "position_m": 0.15546660901198578,
-      "diameter_m": 0.005240075302001745,
-      "chimney_height_m": 0.003,
-      "bevel_deg": 0.0
+      "position_m": 0.1332568761649124,
+      "r_outer_m": 0.0025,
+      "r_inner_m": 0.0025,
+      "wall_thickness_m": 0.0009
     },
     {
       "label": "R2",
-      "position_m": 0.17356660901198578,
-      "diameter_m": 0.008,
-      "chimney_height_m": 0.003,
-      "bevel_deg": 0.0
+      "position_m": 0.15135687616491242,
+      "r_outer_m": 0.004,
+      "r_inner_m": 0.004,
+      "wall_thickness_m": 0.0009
     },
     {
       "label": "R3",
-      "position_m": 0.19854927888404184,
-      "diameter_m": 0.007999999999999998,
-      "chimney_height_m": 0.003,
-      "bevel_deg": 0.0
+      "position_m": 0.17722564926626844,
+      "r_outer_m": 0.004,
+      "r_inner_m": 0.004,
+      "wall_thickness_m": 0.0009
     }
   ],
   "metadata": {
     "root_note": "D5",
-    "mouthpiece_name": "MouthpieceDN16V4",
-    "endhole_optimized": false
+    "mouthpiece_name": "MouthpieceDN16V5"
   }
 }

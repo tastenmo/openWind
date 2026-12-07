@@ -1,4 +1,4 @@
-"""Three-stage multi-key whistle design pipeline."""
+"""Multi-key multi-key whistle design pipeline."""
 
 from __future__ import annotations
 
@@ -6,27 +6,25 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Sequence
 
-from .geometry import PipeGeometry, TaperedBoreGeometry, UndercutTonehole, WhistleGeometryFactory
+from .geometry import PipeGeometry, TaperedBoreGeometry, WhistleGeometryFactory
 from .cma_optimizer import (
     CMAAlgorithmConfig, CMAGenerationProgress, CMAGeometryOptimizer, CMAOptimizationResult,
 )
 from .keys import SUPPORTED_KEYS, WhistleKeyConfig, inner_radius_m, pipe_length_m, scale_mouthpiece_length_m
 from .optimize_bore import LengthEndholeOptimizationResult, optimize_length_endhole
 from .optimize_toneholes import optimize_toneholes
-from .optimize_undercut import UndercutOptimizationResult, optimize_undercut
 from .optimizer import DEFAULT_CHIMNEY_HEIGHT_M, ToneholeLayout, ToneholeOptimizationResult
 from .tuning import IRISH_FOLK_HYBRID, TuningProfile
 
 
 @dataclass
 class FinalWhistleDesign:
-    """Serializable output of all three design stages."""
+    """Serializable output of the design stages."""
 
     key_name: str
     temperament_name: str
     bore: TaperedBoreGeometry
     holes: ToneholeLayout
-    undercut: UndercutOptimizationResult
     metadata: dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
@@ -38,12 +36,9 @@ class FinalWhistleDesign:
                 {
                     "label": h.label,
                     "position_m": h.position_m,
-                    "diameter_m": h.diameter_m,
-                    "chimney_height_m": h.chimney_height_m,
-                    "bevel_deg": h.bevel_deg,
-                    "bevel_side": h.bevel_side,
-                    "radius_in_m": h.radius_in_m,
-                    "radius_out_m": h.radius_out_m,
+                    "r_outer_m": h.r_outer_m,
+                    "r_inner_m": h.r_inner_m,
+                    "wall_thickness_m": h.wall_thickness_m,
                 }
                 for h in self.holes.holes
             ],
@@ -52,7 +47,7 @@ class FinalWhistleDesign:
 
 
 class WhistleDesignPipeline:
-    """Orchestrate bore, tonehole and undercut stages for any supported key."""
+    """Orchestrate bore, tonehole and CMA stages for any supported key."""
 
     def __init__(
         self,
@@ -71,7 +66,6 @@ class WhistleDesignPipeline:
         self.optimize_endhole = optimize_endhole
         self.bore_result: LengthEndholeOptimizationResult | None = None
         self.tonehole_result: ToneholeOptimizationResult | None = None
-        self.undercut_result: UndercutOptimizationResult | None = None
         self.cma_result: CMAOptimizationResult | None = None
         self._cma_optimizer: CMAGeometryOptimizer | None = None
         self._cma_inputs: dict[str, Any] | None = None
@@ -123,15 +117,15 @@ class WhistleDesignPipeline:
         if resume and self._cma_optimizer is not None and inputs != self._cma_inputs:
             raise ValueError("CMA seed or configuration changed; use resume=False to restart.")
         if not resume or self._cma_optimizer is None:
-            self._cma_optimizer = CMAGeometryOptimizer(
+            optimizer = CMAGeometryOptimizer(
                 self.key_config,
                 self.temperament,
-                bore,
-                holes,
                 temperature=self.geometry_factory.temperature,
                 mouthpiece=self.mouthpiece,
                 config=config,
             )
+            optimizer.seed_from_geometry(bore, holes)
+            self._cma_optimizer = optimizer
             self._cma_inputs = inputs
         self.cma_result = self._cma_optimizer.optimize(
             notes=notes, progress_callback=progress_callback, resume=resume,
@@ -139,12 +133,7 @@ class WhistleDesignPipeline:
         )
         return self.cma_result
 
-    def run_stage_3_undercut_optimization(
-        self,
-        bore: TaperedBoreGeometry,
-        holes: ToneholeLayout,
-        bevel_deg: float | None = None,
-    ) -> FinalWhistleDesign:
+    def finalize(self, bore: TaperedBoreGeometry, holes: ToneholeLayout) -> FinalWhistleDesign:
         if (
             self.tonehole_result is not None
             and holes is self.tonehole_result.layout
@@ -157,27 +146,13 @@ class WhistleDesignPipeline:
             and bore != self.cma_result.bore
         ):
             raise ValueError("Use cma_result.bore when finalizing the optimized layout.")
-        cma_result = self.cma_result if (
-            self.cma_result is not None and holes is self.cma_result.layout
-        ) else None
-        if cma_result is not None and bevel_deg is None:
-            self.undercut_result = UndercutOptimizationResult(holes)
-        else:
-            self.undercut_result = optimize_undercut(
-                holes, bevel_deg=0.0 if bevel_deg is None else bevel_deg
-            )
         return FinalWhistleDesign(
             key_name=self.key_config.name,
             temperament_name=self.temperament.name,
             bore=bore,
-            holes=self.undercut_result.layout,
-            undercut=self.undercut_result,
+            holes=holes,
             metadata={
                 "root_note": self.key_config.root_note,
                 "mouthpiece_name": self.mouthpiece.name,
-                "endhole_optimized": self.optimize_endhole or (
-                    cma_result is not None
-                    and cma_result.dna.endhole_radius_m is not None
-                ),
             },
         )

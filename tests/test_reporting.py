@@ -1,7 +1,7 @@
 import numpy as np
 import pytest
 
-from tin_whistle_openwind.geometry import MouthpieceGeometry, TaperedBoreGeometry, UndercutTonehole
+from tin_whistle_openwind.geometry import MouthpieceGeometry, TaperedBoreGeometry, ConicalTonehole
 from tin_whistle_openwind.keys import SUPPORTED_KEYS
 from tin_whistle_openwind.optimizer import ACTIVE_HOLE_LABELS, ToneholeLayout
 from tin_whistle_openwind.reporting import drilling_chart_rows, fingering_tuning_rows
@@ -11,7 +11,7 @@ from tin_whistle_openwind.tuning import IRISH_FOLK_HYBRID, generate_key_frequenc
 @pytest.fixture
 def layout():
     return ToneholeLayout([
-        UndercutTonehole(label, 0.1 + index * 0.02, 0.006, 0.003)
+        ConicalTonehole.cylindrical(label, 0.1 + index * 0.02, 0.006, 0.003)
         for index, label in enumerate(ACTIVE_HOLE_LABELS)
     ])
 

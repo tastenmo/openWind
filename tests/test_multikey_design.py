@@ -7,7 +7,7 @@ from types import SimpleNamespace
 import pytest
 
 import tin_whistle_openwind.pipeline as pipeline_module
-from tin_whistle_openwind.geometry import TaperedBoreGeometry, UndercutTonehole
+from tin_whistle_openwind.geometry import ConicalTonehole, TaperedBoreGeometry
 from tin_whistle_openwind.keys import (
     SUPPORTED_KEYS,
     inner_radius_m,
@@ -101,34 +101,24 @@ def test_six_hole_reference_layout_excludes_lth():
     )
 
 
-def test_tapered_bore_and_undercut_validation():
+def test_tapered_bore_and_conical_tonehole_validation():
     bore = TaperedBoreGeometry.with_bell_contraction("test", 0.0072, 0.26361, 0.0068)
     assert bore.length_m == pytest.approx(0.26361)
     assert bore.segments[-1][1] == pytest.approx(0.0068)
-    hole = UndercutTonehole("hole1", 0.1, 0.006, 0.003, bevel_deg=15.0)
-    assert hole.radius_out_m > hole.radius_in_m
-    maximum_bevel = UndercutTonehole("maximum", 0.1, 0.006, 0.003, bevel_deg=30.0)
-    assert maximum_bevel.bevel_deg == 30.0
-    assert UndercutTonehole("steep", 0.1, 0.006, 0.003, bevel_deg=45.0).bevel_deg == 45.0
+    hole = ConicalTonehole("hole1", 0.1, 0.003, 0.0035, 0.0027)
+    assert hole.to_row()[3:] == pytest.approx([0.0035, 0.003, 0.0027])
+    assert ConicalTonehole.cylindrical("c", 0.1, 0.006, 0.003).r_inner_m == 0.003
     with pytest.raises(ValueError):
-        UndercutTonehole("bad", 0.1, 0.006, 0.003, bevel_deg=90.0)
+        ConicalTonehole("bad", 0.1, 0.003, 0.002, 0.0027)
 
 
-def test_conical_bore_side_hole_survives_acoustic_offset_and_export(monkeypatch):
-    from dataclasses import replace
+def test_conical_hole_survives_acoustic_offset_and_export(monkeypatch):
     import numpy as np
     import tin_whistle_openwind.optimizer as optimizer_module
-    from tin_whistle_openwind.optimize_undercut import optimize_undercut
 
-    hole = UndercutTonehole("L1", 0.09, 0.006, 0.0012, 12.0, bevel_side="bore")
-    assert hole.radius_out_m == pytest.approx(0.003)
-    assert hole.radius_in_m == pytest.approx(0.003 + 0.0012 * math.tan(math.radians(12)))
-    assert hole.to_row()[3:] == pytest.approx([
-        hole.radius_in_m, hole.radius_out_m, hole.chimney_height_m,
-    ])
+    hole = ConicalTonehole("L1", 0.09, 0.003, 0.0033, 0.0012)
+    assert hole.to_row()[3:] == pytest.approx([0.0033, 0.003, 0.0012])
     layout = ToneholeLayout([hole])
-    copied = optimize_undercut(layout, bevel_deg=5).layout.holes[0]
-    assert copied == replace(hole, bevel_deg=5)
     captured = []
 
     def computation(frequencies, main_bore, holes, *args, **kwargs):
@@ -140,18 +130,18 @@ def test_conical_bore_side_hole_survives_acoustic_offset_and_export(monkeypatch)
     model = optimizer_module.OpenWInDToneholeModel(bore, layout, hole_position_offset_m=0.035)
     model.impedance(np.array([500., 600., 700.]), "Degree_1")
     assert captured[1][2:] == pytest.approx([
-        0.125, hole.radius_in_m, hole.radius_out_m, hole.chimney_height_m,
+        0.125, hole.r_inner_m, hole.r_outer_m, hole.wall_thickness_m,
     ])
     pipeline = WhistleDesignPipeline("Soprano_D")
     pipeline.cma_result = SimpleNamespace(
-        bore=bore, layout=layout, dna=SimpleNamespace(endhole_radius_m=None),
+        bore=bore, layout=layout,
     )
-    design = pipeline.run_stage_3_undercut_optimization(bore, layout)
+    design = pipeline.finalize(bore, layout)
     assert design.holes is layout
     saved_hole = design.to_dict()["holes"][0]
-    assert saved_hole["bevel_side"] == "bore"
-    assert saved_hole["radius_in_m"] == hole.radius_in_m
-    assert saved_hole["radius_out_m"] == hole.radius_out_m
+    assert saved_hole["r_inner_m"] == hole.r_inner_m
+    assert saved_hole["r_outer_m"] == hole.r_outer_m
+    assert "bevel_deg" not in saved_hole
 
 
 def test_pipeline_stage_outputs(record_property):
@@ -209,8 +199,8 @@ def test_pipeline_stage_outputs(record_property):
         (bore.length_m - holes.holes[-1].position_m) * 1000.0
     )
     with pytest.raises(ValueError, match="tonehole_result.bore"):
-        pipeline.run_stage_3_undercut_optimization(stage_1_bore, holes)
-    design = pipeline.run_stage_3_undercut_optimization(bore, holes)
+        pipeline.finalize(stage_1_bore, holes)
+    design = pipeline.finalize(bore, holes)
     assert len(design.holes.holes) == 6
     assert design.key_name == "Soprano High D"
     assert design.to_dict()["temperament"] == IRISH_FOLK_HYBRID.name
@@ -230,7 +220,9 @@ def test_pipeline_uses_requested_mouthpiece_through_all_stages(monkeypatch):
         optimize_endhole=False,
     )
     bore = TaperedBoreGeometry.cylindrical("test bore", 0.0071, 0.24)
-    layout = ToneholeLayout([])
+    layout = ToneholeLayout([
+        ConicalTonehole.cylindrical(f"H{i}", 0.05 + 0.03 * i, 0.006, 0.003) for i in range(6)
+    ])
     optimized_mouthpieces = []
 
     assert pipeline.mouthpiece.name == "MouthpieceDN16V4"
@@ -249,41 +241,32 @@ def test_pipeline_uses_requested_mouthpiece_through_all_stages(monkeypatch):
         return SimpleNamespace(layout=layout, bore=bore)
 
     class FakeCMAOptimizer:
-        def __init__(self, key_config, temperament, optimized_bore, optimized_layout, **kwargs):
-            self.bore = optimized_bore
-            self.layout = optimized_layout
+        def __init__(self, key_config, temperament, **kwargs):
+            self.bore = bore
+            self.layout = layout
+
+        def seed_from_geometry(self, seed_bore, seed_layout):
+            pass
 
         def optimize(self, **kwargs):
             return SimpleNamespace(
                 bore=self.bore,
                 layout=self.layout,
-                dna=SimpleNamespace(endhole_radius_m=0.0071),
             )
 
-    bevels = []
     monkeypatch.setattr(pipeline_module, "optimize_length_endhole", fake_optimize_length_endhole)
     monkeypatch.setattr(pipeline_module, "optimize_toneholes", fake_optimize_toneholes)
     monkeypatch.setattr(
         pipeline_module, "CMAGeometryOptimizer", FakeCMAOptimizer
     )
-    monkeypatch.setattr(
-        pipeline_module,
-        "optimize_undercut",
-        lambda optimized_layout, bevel_deg=0.0: (
-            bevels.append(bevel_deg) or SimpleNamespace(layout=optimized_layout)
-        ),
-    )
-
     pipeline.run_stage_1_length_endhole_optimization()
     pipeline.run_stage_2_tonehole_optimization(bore, chimney_height_m=0.0022)
     pipeline.run_cma_refinement(bore, layout)
-    design = pipeline.run_stage_3_undercut_optimization(bore, layout)
+    design = pipeline.finalize(bore, layout)
 
     assert optimized_mouthpieces == [
         (pipeline.mouthpiece, False),
         (pipeline.mouthpiece, 0.0022),
     ]
-    assert bevels == []
     assert design.holes is layout
     assert design.metadata["mouthpiece_name"] == "MouthpieceDN16V4"
-    assert design.metadata["endhole_optimized"] is True

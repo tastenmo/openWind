@@ -2,7 +2,7 @@ import numpy as np
 import pytest
 from scipy.optimize import OptimizeResult
 
-from tin_whistle_openwind.geometry import TaperedBoreGeometry, UndercutTonehole
+from tin_whistle_openwind.geometry import TaperedBoreGeometry, ConicalTonehole
 from tin_whistle_openwind.keys import SUPPORTED_KEYS
 from tin_whistle_openwind.optimizer import (
     ACTIVE_HOLE_LABELS,
@@ -16,7 +16,7 @@ from tin_whistle_openwind.tuning import IRISH_FOLK_HYBRID
 
 def layout_with_positions(positions):
     return ToneholeLayout([
-        UndercutTonehole(label, position, 0.006, 0.003)
+        ConicalTonehole.cylindrical(label, position, 0.006, 0.003)
         for label, position in zip(ACTIVE_HOLE_LABELS, positions)
     ])
 
@@ -62,7 +62,7 @@ def test_solver_constraints_allow_short_hand_gap(monkeypatch):
         return OptimizeResult(x=x0, fun=0.0, success=True, jac=None)
 
     monkeypatch.setattr("tin_whistle_openwind.optimizer.minimize", minimize)
-    result = optimizer.optimize(layout.positions_m, layout.diameters_m)
+    result = optimizer.optimize(layout.positions_m, layout.outer_diameters_m)
     assert result.layout.positions_m == pytest.approx(layout.positions_m)
 
 
@@ -72,7 +72,7 @@ def test_pipeline_stage_two_fits_requested_chimney_height(monkeypatch):
     observed_heights = []
 
     def objective(self, vector, notes):
-        observed_heights.append([hole.chimney_height_m for hole in self._layout(vector).holes])
+        observed_heights.append([hole.wall_thickness_m for hole in self._layout(vector).holes])
         return 0.0
 
     monkeypatch.setattr(ToneholeOptimizer, "objective", objective)
@@ -85,7 +85,7 @@ def test_pipeline_stage_two_fits_requested_chimney_height(monkeypatch):
     assert observed_heights
     for heights in observed_heights:
         assert heights == pytest.approx([0.0022] * 6)
-    assert [hole.chimney_height_m for hole in layout.holes] == pytest.approx([0.0022] * 6)
+    assert [hole.wall_thickness_m for hole in layout.holes] == pytest.approx([0.0022] * 6)
 
 
 def test_stage_two_default_chimney_height_is_unchanged():
@@ -94,7 +94,7 @@ def test_stage_two_default_chimney_height_is_unchanged():
         TaperedBoreGeometry.cylindrical("test", 0.0065, 0.25),
     )
     layout = optimizer._layout(layout_with_positions([0.1, 0.12, 0.14, 0.15, 0.17, 0.19]).to_vector())
-    assert [hole.chimney_height_m for hole in layout.holes] == pytest.approx([0.0009] * 6)
+    assert [hole.wall_thickness_m for hole in layout.holes] == pytest.approx([0.0009] * 6)
 
 
 @pytest.mark.parametrize("height", [0.0, -0.001, np.nan, np.inf])
