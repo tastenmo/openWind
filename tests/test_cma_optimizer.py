@@ -49,6 +49,29 @@ def test_default_decode_is_non_widening_with_valid_holes():
     assert decoded.x_split_m == round(0.5 * (positions[2] + positions[3]), 4)
 
 
+def test_decode_enforces_four_millimeter_bore_radius_floor():
+    genome = make_genome()
+    vector = genome.default_vector(pipe_length_m(KEY))
+    vector[1:4] = 1.0
+
+    decoded = genome.decode(vector)
+
+    assert [radius for _, radius in decoded.bore.segments[1:]] == pytest.approx(
+        [0.004, 0.004, 0.004]
+    )
+
+
+def test_decode_caps_inner_hole_diameter_at_eight_millimeters():
+    genome = make_genome()
+    vector = genome.default_vector(pipe_length_m(KEY))
+    vector[10:22] = 1.0
+
+    decoded = genome.decode(vector)
+
+    assert max(hole.r_inner_m for hole in decoded.layout.holes) == pytest.approx(0.004)
+    assert all(hole.r_inner_m >= hole.r_outer_m for hole in decoded.layout.holes)
+
+
 def test_repair_enforces_bounds_and_spacing():
     genome = make_genome()
     rng = np.random.default_rng(0)

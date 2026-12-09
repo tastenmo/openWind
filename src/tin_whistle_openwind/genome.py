@@ -22,6 +22,7 @@ BORE_STEP_RANGE_M = (0.0, 0.0025)
 POSITION_RANGE_M = (0.020, 0.230)
 R_OUTER_RANGE_M = (0.00225, 0.0040)
 HOLE_FLARE_RANGE_M = (0.0, 0.0020)
+MAX_INNER_HOLE_RADIUS_M = 0.0040
 LENGTH_RESOLUTION_M = 1e-4
 RADIUS_RESOLUTION_M = 5e-5
 BORE_FIT_FRACTION = 0.9
@@ -122,7 +123,7 @@ class SimplifiedBoreGenome:
         length = float(physical[L_BODY_INDEX])
         steps = physical[DELTA_R_SLICE]
         raw_radii = self.r_mouthpiece_m - np.cumsum(steps)
-        floor = 0.5 * self.r_min_m
+        floor = self.r_min_m
         r_split, r_pre_end, r_end = np.maximum(raw_radii, floor)
         x_split = self.x_split_m(physical)
         bore = TaperedBoreGeometry(
@@ -136,7 +137,9 @@ class SimplifiedBoreGenome:
         )
         positions = physical[POSITION_SLICE]
         r_outer = physical[R_OUTER_SLICE]
-        r_inner = r_outer + physical[DELTA_R_HOLE_SLICE]
+        r_inner = np.minimum(
+            r_outer + physical[DELTA_R_HOLE_SLICE], MAX_INNER_HOLE_RADIUS_M
+        )
         layout = ToneholeLayout([
             ConicalTonehole(
                 label, float(x), float(outer), float(inner), self.wall_thickness_m
