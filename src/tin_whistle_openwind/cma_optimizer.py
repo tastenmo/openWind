@@ -9,7 +9,7 @@ import tempfile
 import uuid
 from concurrent.futures import ProcessPoolExecutor
 from contextlib import ExitStack
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from datetime import datetime, timezone
 from numbers import Real
 from pathlib import Path
@@ -119,6 +119,33 @@ class CMAOptimizationResult:
     def improved(self) -> bool:
         return self.final_cost < self.initial_cost - 1e-6
 
+    @property
+    def cost_reduction(self) -> float:
+        return float(self.initial_cost - self.final_cost)
+
+    @property
+    def pitch_cost_reduction(self) -> float:
+        return float(self.initial_pitch_cost - self.final_pitch_cost)
+
+    @property
+    def q_reward_increase(self) -> float:
+        return float(self.final_q_reward - self.initial_q_reward)
+
+    @property
+    def penalty_reduction(self) -> float:
+        initial_penalty = self.initial_d_out_penalty + self.initial_geometry_penalty
+        final_penalty = self.final_d_out_penalty + self.final_geometry_penalty
+        return float(initial_penalty - final_penalty)
+
+    @property
+    def cost_reduction_decomposition(self) -> dict[str, float]:
+        """Explain cost reduction by pitch improvement, Q benefit and penalty removal."""
+        return {
+            "pitch_cost_reduction": self.pitch_cost_reduction,
+            "q_reward_increase": self.q_reward_increase,
+            "penalty_reduction": self.penalty_reduction,
+        }
+
 
 @dataclass(frozen=True)
 class CMAGenerationProgress:
@@ -129,6 +156,8 @@ class CMAGenerationProgress:
     best_cost: float
     unique_candidates_scored: int
     total_unique_candidates_scored: int
+    local_refinement_passes_completed: int
+    local_refinement_evaluations: int
     sigma_used: float
     population_cost_min: float
     population_cost_median: float
@@ -197,7 +226,7 @@ class _CMASession:
 
 
 class CMAGeometryOptimizer:
-    """Minimize root-relative pitch/Q cost plus soft penalties over the 22-parameter genome."""
+    """Minimize pitch/Q cost plus penalties, carrying the best-so-far in each population."""
 
     def __init__(
         self,
@@ -209,6 +238,10 @@ class CMAGeometryOptimizer:
         seed_vector: np.ndarray | None = None,
     ) -> None:
         self.config = config or CMAAlgorithmConfig()
+        self.key_config = key_config
+        self.tuning = tuning
+        self.mouthpiece = mouthpiece
+        self.temperature = temperature
         self._scorer = GeometryScorer(key_config, tuning, mouthpiece, self.config, temperature)
         self.genome: SimplifiedBoreGenome = self._scorer.genome
         if seed_vector is None:
@@ -220,6 +253,25 @@ class CMAGeometryOptimizer:
 
     def seed_from_geometry(self, bore: TaperedBoreGeometry, layout: ToneholeLayout) -> None:
         """Seed the search from an existing bore and six-hole layout."""
+        heights = np.asarray([hole.wall_thickness_m for hole in layout.holes], dtype=float)
+        if heights.size == 0 or not np.all(np.isfinite(heights)) or np.any(heights <= 0.0):
+            raise ValueError("Seed toneholes must have finite, positive wall thickness.")
+        if not np.allclose(heights, heights[0], rtol=1e-9, atol=1e-12):
+            raise ValueError("CMA-ES requires one fixed wall thickness for all seed toneholes.")
+        if not np.isclose(
+            self.config.wall_thickness_m, float(heights[0]), rtol=1e-9, atol=1e-12
+        ):
+            self.config = replace(
+                self.config, wall_thickness_m=float(heights[0])
+            )
+            self._scorer = GeometryScorer(
+                self.key_config,
+                self.tuning,
+                self.mouthpiece,
+                self.config,
+                self.temperature,
+            )
+            self.genome = self._scorer.genome
         self.seed_vector = self.genome.repair(self.genome.from_geometry(bore, layout))
 
     def _worker_count(self) -> int:
@@ -320,6 +372,7 @@ class CMAGeometryOptimizer:
         resume: bool = False,
         diagnostics_callback: Callable[[CMAGenerationProgress], None] | None = None,
         resume_sigma: float | None = None,
+        local_refinement_passes: int | None = None,
     ) -> CMAOptimizationResult:
         if resume_sigma is not None:
             if (
@@ -331,6 +384,17 @@ class CMAGeometryOptimizer:
                 raise ValueError("resume_sigma must be finite and positive.")
             if not resume:
                 raise ValueError("resume_sigma requires resume=True.")
+        if local_refinement_passes is not None and (
+            not isinstance(local_refinement_passes, int)
+            or isinstance(local_refinement_passes, bool)
+            or local_refinement_passes < 0
+        ):
+            raise ValueError("local_refinement_passes must be a non-negative integer.")
+        refinement_passes = (
+            self.config.local_refinement_passes
+            if local_refinement_passes is None
+            else local_refinement_passes
+        )
         available = list(DEGREE_LABELS)
         if self.config.include_second_register:
             available.extend(note for note in SECOND_REGISTER_FINGERINGS if note not in available)
@@ -378,19 +442,26 @@ class CMAGeometryOptimizer:
                     ),
                 ))
             for generation in range(1, self.config.generations + 1):
-                stops = strategy.stop()
-                if stops:
-                    stop_reason = "cma_stop: " + ", ".join(sorted(stops))
-                    break
                 if session.pending_samples is None and session.pending_resume_sigma is not None:
                     strategy.sigma = session.pending_resume_sigma
                     resume_sigma_applied = session.pending_resume_sigma
                     session.pending_resume_sigma = None
+                # The injected incumbent flattens tolFunHist; a requested sigma reset also
+                # resumes past tolflatfitness so the new exploration can take effect.
+                ignored_stops = ("tolfunhist",)
+                if resumed and resume_sigma is not None:
+                    ignored_stops += ("tolflatfitness",)
+                stops = strategy.stop(ignore_list=ignored_stops)
+                if stops:
+                    stop_reason = "cma_stop: " + ", ".join(sorted(stops))
+                    break
                 sigma_used = float(strategy.sigma)
                 samples = session.pending_samples
                 if samples is None:
                     samples = strategy.ask()
-                    session.pending_samples = samples
+                samples = list(samples)
+                samples[-1] = session.best.vector.copy()
+                session.pending_samples = samples
                 candidates = [self.genome.repair(sample) for sample in samples]
                 candidate_keys = [vector_key(candidate) for candidate in candidates]
                 new_keys = {key for key in candidate_keys if key not in scorer.cache}
@@ -404,7 +475,7 @@ class CMAGeometryOptimizer:
                 session.generations += 1
                 session.best, passes, evaluations = self._refine(
                     session.best, selected_notes, executor,
-                    self.config.local_refinement_passes, evaluation_limit,
+                    refinement_passes, evaluation_limit,
                 )
                 local_passes += passes
                 local_evaluations += evaluations
@@ -436,6 +507,8 @@ class CMAGeometryOptimizer:
                         generation=generation, total_generation=session.generations,
                         best_cost=session.best.cost, unique_candidates_scored=unique,
                         total_unique_candidates_scored=scorer.evaluations,
+                        local_refinement_passes_completed=passes,
+                        local_refinement_evaluations=evaluations,
                         sigma_used=sigma_used,
                         population_cost_min=row["population_cost_min"],
                         population_cost_median=row["population_cost_median"],
@@ -484,13 +557,14 @@ class CMAGeometryOptimizer:
                 self._log_payload(
                     result, decoded, selected_notes, history, started_at,
                     perf_counter() - started, start_cost, generations_before, evaluations_before,
+                    refinement_passes,
                 ),
             )
         return result
 
     def _log_payload(
         self, result: CMAOptimizationResult, decoded, notes, history, started_at,
-        elapsed, start_cost, generations_before, evaluations_before,
+        elapsed, start_cost, generations_before, evaluations_before, refinement_passes,
     ) -> dict[str, Any]:
         result_data = asdict(result)
         del result_data["logbook_path"], result_data["bore"], result_data["layout"]
@@ -499,6 +573,7 @@ class CMAGeometryOptimizer:
             "genome": "simplified_3_segment_conical_tonehole_22",
             "started_at_utc": started_at.isoformat(), "elapsed_seconds": elapsed,
             "config": asdict(self.config), "notes": notes,
+            "local_refinement_passes_per_generation": refinement_passes,
             "seed_vector": self.seed_vector, "generation_history": history,
             "search_start_cost": start_cost, "resumed": result.resumed,
             "generations_before": generations_before,

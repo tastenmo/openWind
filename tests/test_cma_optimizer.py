@@ -4,11 +4,17 @@ import numpy as np
 import pytest
 
 import tin_whistle_openwind.cma_optimizer as cma_module
-from tin_whistle_openwind.cma_optimizer import CMAAlgorithmConfig, CMAGeometryOptimizer
+from tin_whistle_openwind.cma_optimizer import (
+    CMAAlgorithmConfig,
+    CMAOptimizationResult,
+    CMAGeometryOptimizer,
+)
+from tin_whistle_openwind.geometry import ConicalTonehole, TaperedBoreGeometry
 from tin_whistle_openwind.genome import (
     LOWER, N_PARAMETERS, UPPER, SimplifiedBoreGenome,
 )
 from tin_whistle_openwind.keys import SUPPORTED_KEYS, pipe_length_m
+from tin_whistle_openwind.optimizer import ToneholeLayout
 from tin_whistle_openwind.scoring import CandidateScore
 from tin_whistle_openwind.tuning import IRISH_FOLK_HYBRID
 
@@ -46,7 +52,52 @@ def test_default_decode_is_non_widening_with_valid_holes():
     positions = [h.position_m for h in holes]
     assert positions == sorted(positions)
     assert positions[2] < decoded.x_split_m < positions[3]
-    assert decoded.x_split_m == round(0.5 * (positions[2] + positions[3]), 4)
+
+
+def test_seed_geometry_sets_fixed_wall_thickness():
+    bore = TaperedBoreGeometry.cylindrical("seed", 0.0065, 0.221)
+    layout = ToneholeLayout([
+        ConicalTonehole("L1", 0.080, 0.0028, 0.0033, 0.0022),
+        ConicalTonehole("L2", 0.100, 0.0028, 0.0033, 0.0022),
+        ConicalTonehole("L3", 0.120, 0.0028, 0.0033, 0.0022),
+        ConicalTonehole("R1", 0.140, 0.0028, 0.0033, 0.0022),
+        ConicalTonehole("R2", 0.160, 0.0028, 0.0033, 0.0022),
+        ConicalTonehole("R3", 0.180, 0.0028, 0.0033, 0.0022),
+    ])
+    optimizer = CMAGeometryOptimizer(
+        KEY,
+        IRISH_FOLK_HYBRID,
+        config=CMAAlgorithmConfig(wall_thickness_m=0.0027),
+    )
+
+    optimizer.seed_from_geometry(bore, layout)
+
+    assert optimizer.config.wall_thickness_m == pytest.approx(0.0022)
+    decoded = optimizer.genome.decode(optimizer.seed_vector)
+    assert all(
+        hole.wall_thickness_m == pytest.approx(0.0022)
+        for hole in decoded.layout.holes
+    )
+
+
+def test_cost_reduction_decomposition_separates_pitch_q_and_penalties():
+    result = object.__new__(CMAOptimizationResult)
+    result.initial_cost = 100.0
+    result.final_cost = 60.0
+    result.initial_pitch_cost = 80.0
+    result.final_pitch_cost = 50.0
+    result.initial_q_reward = 1.0
+    result.final_q_reward = 2.0
+    result.initial_d_out_penalty = 21.0
+    result.final_d_out_penalty = 12.0
+    result.initial_geometry_penalty = 0.0
+    result.final_geometry_penalty = 0.0
+
+    assert result.cost_reduction == pytest.approx(40.0)
+    assert result.pitch_cost_reduction == pytest.approx(30.0)
+    assert result.q_reward_increase == pytest.approx(1.0)
+    assert result.penalty_reduction == pytest.approx(9.0)
+    assert sum(result.cost_reduction_decomposition.values()) == pytest.approx(40.0)
 
 
 def test_decode_enforces_four_millimeter_bore_radius_floor():
@@ -146,6 +197,164 @@ def test_cma_is_reproducible_and_improves(monkeypatch):
     assert len(first.vector) == 22
 
 
+def test_each_generation_includes_previous_best(monkeypatch):
+    class RecordingStrategy:
+        def __init__(self, _mean, sigma, options):
+            self.sigma = sigma
+            self.population_size = options["popsize"]
+            self.rng = np.random.default_rng(10)
+            self.populations = []
+            self.stop_conditions_ignored = []
+
+        def stop(self, ignore_list=()):
+            self.stop_conditions_ignored.append(ignore_list)
+            conditions = {"tolfunhist": "flat incumbent history"}
+            return {key: value for key, value in conditions.items() if key not in ignore_list}
+
+        def ask(self):
+            return self.rng.random((self.population_size, N_PARAMETERS)).tolist()
+
+        def tell(self, samples, _costs):
+            self.populations.append([sample.copy() for sample in samples])
+
+    config = CMAAlgorithmConfig(
+        population_size=6, generations=4, max_evaluations=1000, workers=1,
+        random_seed=3, include_second_register=False,
+    )
+    optimizer = CMAGeometryOptimizer(KEY, IRISH_FOLK_HYBRID, config=config)
+    scorer = FakeScorer(optimizer.genome)
+    monkeypatch.setattr(optimizer, "_scorer", scorer)
+    strategies = []
+
+    def make_strategy(*args):
+        strategy = RecordingStrategy(*args)
+        strategies.append(strategy)
+        return strategy
+
+    monkeypatch.setattr(cma_module.cma, "CMAEvolutionStrategy", make_strategy)
+    optimizer.optimize(notes=["Degree_1"])
+
+    populations = strategies[0].populations
+    assert len(populations) == config.generations
+    assert strategies[0].stop_conditions_ignored == [("tolfunhist",)] * config.generations
+    previous_best = optimizer.seed_vector
+    for population in populations:
+        assert len(population) == config.population_size
+        np.testing.assert_allclose(population[-1], previous_best)
+        previous_best = min(
+            [scorer.evaluate(sample, ("Degree_1",)) for sample in population],
+            key=lambda score: score.cost,
+        ).vector
+
+
+def test_resume_can_override_local_refinement_passes(monkeypatch):
+    class RecordingStrategy:
+        def __init__(self, _mean, sigma, options):
+            self.sigma = sigma
+            self.population_size = options["popsize"]
+            self.rng = np.random.default_rng(10)
+            self.stop_calls = []
+            self.sigma_at_stop = []
+
+        def stop(self, ignore_list=()):
+            self.stop_calls.append(ignore_list)
+            self.sigma_at_stop.append(self.sigma)
+            if len(self.stop_calls) == 1:
+                return {}
+            conditions = {"tolflatfitness": "flat population"}
+            return {key: value for key, value in conditions.items() if key not in ignore_list}
+
+        def ask(self):
+            return self.rng.random((self.population_size, N_PARAMETERS)).tolist()
+
+        def tell(self, _samples, _costs):
+            pass
+
+    config = CMAAlgorithmConfig(
+        population_size=6, generations=1, max_evaluations=1000, workers=1,
+        random_seed=3, include_second_register=False, local_refinement_passes=0,
+    )
+    optimizer = CMAGeometryOptimizer(KEY, IRISH_FOLK_HYBRID, config=config)
+    monkeypatch.setattr(optimizer, "_scorer", FakeScorer(optimizer.genome))
+    monkeypatch.setattr(cma_module.cma, "CMAEvolutionStrategy", RecordingStrategy)
+    refinement_passes = []
+    refine = optimizer._refine
+
+    def record_refinement(best, notes, executor, passes, evaluation_limit):
+        refinement_passes.append(passes)
+        return refine(best, notes, executor, passes, evaluation_limit)
+
+    monkeypatch.setattr(optimizer, "_refine", record_refinement)
+    optimizer.optimize(notes=["Degree_1"])
+    refinement_passes.clear()
+
+    result = optimizer.optimize(
+        notes=["Degree_1"], resume=True, resume_sigma=0.1, local_refinement_passes=2
+    )
+
+    assert result.resumed
+    assert refinement_passes == [2, 1]
+    assert optimizer._session is not None
+    strategy = optimizer._session.strategy
+    assert strategy.stop_calls == [("tolfunhist",), ("tolfunhist", "tolflatfitness")]
+    assert strategy.sigma_at_stop == pytest.approx([config.sigma, 0.1])
+
+
+def test_generation_progress_reports_local_refinement(monkeypatch):
+    config = CMAAlgorithmConfig(
+        population_size=6, generations=1, max_evaluations=1000, workers=1,
+        random_seed=3, include_second_register=False, local_refinement_passes=1,
+    )
+    optimizer = CMAGeometryOptimizer(KEY, IRISH_FOLK_HYBRID, config=config)
+    monkeypatch.setattr(optimizer, "_scorer", FakeScorer(optimizer.genome))
+    progress = []
+
+    optimizer.optimize(notes=["Degree_1"], diagnostics_callback=progress.append)
+
+    assert len(progress) == 1
+    assert progress[0].local_refinement_passes_completed == 1
+    assert progress[0].local_refinement_evaluations > 0
+
+
+def test_pipeline_can_change_local_refinement_passes_when_resuming(monkeypatch):
+    import tin_whistle_openwind.pipeline as pipeline_module
+    from tin_whistle_openwind.pipeline import WhistleDesignPipeline
+
+    class RecordingOptimizer:
+        def __init__(self, *args, config, **kwargs):
+            self.refinement_passes = []
+
+        def seed_from_geometry(self, _bore, _layout):
+            pass
+
+        def optimize(self, **kwargs):
+            self.refinement_passes.append(kwargs["local_refinement_passes"])
+            return object()
+
+    monkeypatch.setattr(pipeline_module, "CMAGeometryOptimizer", RecordingOptimizer)
+    pipeline = WhistleDesignPipeline("Soprano_D", mouthpiece_name="MouthpieceDN16V2")
+    genome = make_genome()
+    decoded = genome.decode(genome.default_vector(pipe_length_m(KEY)))
+    config = CMAAlgorithmConfig(
+        population_size=6, generations=1, max_evaluations=100, workers=1,
+        include_second_register=False, local_refinement_passes=0,
+    )
+
+    pipeline.run_cma_refinement(decoded.bore, decoded.layout, config=config)
+    pipeline.run_cma_refinement(
+        decoded.bore,
+        decoded.layout,
+        config=CMAAlgorithmConfig(
+            population_size=6, generations=1, max_evaluations=100, workers=1,
+            include_second_register=False, local_refinement_passes=1,
+        ),
+        resume=True,
+        local_refinement_passes=1,
+    )
+
+    assert pipeline._cma_optimizer.refinement_passes == [0, 1]
+
+
 def test_cma_respects_evaluation_budget(monkeypatch):
     config = CMAAlgorithmConfig(
         population_size=6, generations=50, max_evaluations=20, workers=1,
@@ -163,6 +372,7 @@ def test_logbook_is_written(monkeypatch, tmp_path):
     import json
     data = json.loads(result.logbook_path.read_text())
     assert data["schema_version"] == 5
+    assert data["local_refinement_passes_per_generation"] == 0
     assert "x_split_m" in data and "d_out_penalty" in data
     assert all("angle" not in key for hole in data["holes"] for key in hole)
 

@@ -105,8 +105,9 @@ class WhistleDesignPipeline:
         resume: bool = False,
         diagnostics_callback: Callable[[CMAGenerationProgress], None] | None = None,
         resume_sigma: float | None = None,
+        local_refinement_passes: int | None = None,
     ) -> CMAOptimizationResult:
-        """Refine geometry, optionally continuing the strategy held by this pipeline."""
+        """Refine geometry, optionally resuming with per-call refinement passes."""
         config = config or CMAAlgorithmConfig()
         inputs = {
             "key": asdict(self.key_config), "tuning": asdict(self.temperament),
@@ -114,8 +115,18 @@ class WhistleDesignPipeline:
             "mouthpiece": asdict(self.mouthpiece),
             "temperature": self.geometry_factory.temperature, "config": asdict(config),
         }
-        if resume and self._cma_optimizer is not None and inputs != self._cma_inputs:
-            raise ValueError("CMA seed or configuration changed; use resume=False to restart.")
+        if resume and self._cma_optimizer is not None:
+            current_inputs = dict(inputs)
+            current_config = dict(current_inputs["config"])
+            current_config.pop("local_refinement_passes")
+            current_inputs["config"] = current_config
+            assert self._cma_inputs is not None
+            previous_inputs = dict(self._cma_inputs)
+            previous_config = dict(previous_inputs["config"])
+            previous_config.pop("local_refinement_passes")
+            previous_inputs["config"] = previous_config
+            if current_inputs != previous_inputs:
+                raise ValueError("CMA seed or configuration changed; use resume=False to restart.")
         if not resume or self._cma_optimizer is None:
             optimizer = CMAGeometryOptimizer(
                 self.key_config,
@@ -130,6 +141,10 @@ class WhistleDesignPipeline:
         self.cma_result = self._cma_optimizer.optimize(
             notes=notes, progress_callback=progress_callback, resume=resume,
             diagnostics_callback=diagnostics_callback, resume_sigma=resume_sigma,
+            local_refinement_passes=(
+                config.local_refinement_passes
+                if local_refinement_passes is None else local_refinement_passes
+            ),
         )
         return self.cma_result
 
