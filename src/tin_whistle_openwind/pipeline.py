@@ -2,13 +2,16 @@
 
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass, field
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Sequence
 
 from .geometry import PipeGeometry, TaperedBoreGeometry, WhistleGeometryFactory
 from .cma_optimizer import (
-    CMAAlgorithmConfig, CMAGenerationProgress, CMAGeometryOptimizer, CMAOptimizationResult,
+    BIPOPGenerationProgress,
+    BIPOPOptimizationResult,
+    CMAAlgorithmConfig,
+    run_bipop_optimization,
 )
 from .keys import SUPPORTED_KEYS, WhistleKeyConfig, inner_radius_m, pipe_length_m, scale_mouthpiece_length_m
 from .optimize_bore import LengthEndholeOptimizationResult, optimize_length_endhole
@@ -66,9 +69,7 @@ class WhistleDesignPipeline:
         self.optimize_endhole = optimize_endhole
         self.bore_result: LengthEndholeOptimizationResult | None = None
         self.tonehole_result: ToneholeOptimizationResult | None = None
-        self.cma_result: CMAOptimizationResult | None = None
-        self._cma_optimizer: CMAGeometryOptimizer | None = None
-        self._cma_inputs: dict[str, Any] | None = None
+        self.bipop_result: BIPOPOptimizationResult | None = None
 
     def run_stage_1_length_endhole_optimization(
         self, starting_bore_radius_m: float | None = None
@@ -94,59 +95,28 @@ class WhistleDesignPipeline:
         )
         return self.tonehole_result.layout
 
-    def run_cma_refinement(
+    def run_bipop_optimization(
         self,
         bore: TaperedBoreGeometry,
         holes: ToneholeLayout,
         config: CMAAlgorithmConfig | None = None,
         notes: Sequence[str] | None = None,
-        progress_callback: Callable[[int, float, int], None] | None = None,
-        *,
-        resume: bool = False,
-        diagnostics_callback: Callable[[CMAGenerationProgress], None] | None = None,
-        resume_sigma: float | None = None,
-        local_refinement_passes: int | None = None,
-    ) -> CMAOptimizationResult:
-        """Refine geometry, optionally resuming with per-call refinement passes."""
+        progress_callback: Callable[[BIPOPGenerationProgress], None] | None = None,
+    ) -> BIPOPOptimizationResult:
+        """Run one complete seeded BIPOP search and validate its snapped Pareto front."""
         config = config or CMAAlgorithmConfig()
-        inputs = {
-            "key": asdict(self.key_config), "tuning": asdict(self.temperament),
-            "bore": asdict(bore), "holes": asdict(holes),
-            "mouthpiece": asdict(self.mouthpiece),
-            "temperature": self.geometry_factory.temperature, "config": asdict(config),
-        }
-        if resume and self._cma_optimizer is not None:
-            current_inputs = dict(inputs)
-            current_config = dict(current_inputs["config"])
-            current_config.pop("local_refinement_passes")
-            current_inputs["config"] = current_config
-            assert self._cma_inputs is not None
-            previous_inputs = dict(self._cma_inputs)
-            previous_config = dict(previous_inputs["config"])
-            previous_config.pop("local_refinement_passes")
-            previous_inputs["config"] = previous_config
-            if current_inputs != previous_inputs:
-                raise ValueError("CMA seed or configuration changed; use resume=False to restart.")
-        if not resume or self._cma_optimizer is None:
-            optimizer = CMAGeometryOptimizer(
-                self.key_config,
-                self.temperament,
-                temperature=self.geometry_factory.temperature,
-                mouthpiece=self.mouthpiece,
-                config=config,
-            )
-            optimizer.seed_from_geometry(bore, holes)
-            self._cma_optimizer = optimizer
-            self._cma_inputs = inputs
-        self.cma_result = self._cma_optimizer.optimize(
-            notes=notes, progress_callback=progress_callback, resume=resume,
-            diagnostics_callback=diagnostics_callback, resume_sigma=resume_sigma,
-            local_refinement_passes=(
-                config.local_refinement_passes
-                if local_refinement_passes is None else local_refinement_passes
-            ),
+        self.bipop_result = run_bipop_optimization(
+            bore,
+            holes,
+            key_config=self.key_config,
+            tuning=self.temperament,
+            mouthpiece=self.mouthpiece,
+            config=config,
+            temperature=self.geometry_factory.temperature,
+            notes=notes,
+            progress_callback=progress_callback,
         )
-        return self.cma_result
+        return self.bipop_result
 
     def finalize(self, bore: TaperedBoreGeometry, holes: ToneholeLayout) -> FinalWhistleDesign:
         if (
@@ -156,11 +126,11 @@ class WhistleDesignPipeline:
         ):
             raise ValueError("Use tonehole_result.bore after Stage 2, not the Stage 1 bore.")
         if (
-            self.cma_result is not None
-            and holes is self.cma_result.layout
-            and bore != self.cma_result.bore
+            self.bipop_result is not None
+            and holes is self.bipop_result.layout
+            and bore != self.bipop_result.bore
         ):
-            raise ValueError("Use cma_result.bore when finalizing the optimized layout.")
+            raise ValueError("Use bipop_result.bore when finalizing the optimized layout.")
         return FinalWhistleDesign(
             key_name=self.key_config.name,
             temperament_name=self.temperament.name,

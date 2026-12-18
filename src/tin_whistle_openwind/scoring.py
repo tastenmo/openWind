@@ -8,7 +8,7 @@ from typing import TYPE_CHECKING, Sequence
 import numpy as np
 from scipy.signal import find_peaks
 
-from .genome import SimplifiedBoreGenome
+from .genome import GenomeParameters, SimplifiedBoreGenome
 from .geometry import DEFAULT_TEMPERATURE, MouthpieceGeometry, WhistleGeometryFactory
 from .keys import WhistleKeyConfig
 from .optimizer import OpenWInDToneholeModel
@@ -20,7 +20,6 @@ if TYPE_CHECKING:
 
 MISSING_RESONANCE_COST_CENTS = 1200.0
 ROOT_ERROR_WEIGHT = 10.0
-SIMULATION_FAILURE_COST = 1e6
 
 
 def _normalized_note_weights(notes: Sequence[str], root_weight: float) -> dict[str, float]:
@@ -80,6 +79,9 @@ class CandidateScore:
     errors: dict[str, float] = field(default_factory=dict)
     relative_errors: dict[str, float] = field(default_factory=dict)
     q_factors: dict[str, float | None] = field(default_factory=dict)
+    pitch_cost_oct1: float = 0.0
+    pitch_cost_oct2: float = 0.0
+    q_min: float | None = None
 
 
 def vector_key(vector: np.ndarray) -> tuple[float, ...]:
@@ -104,6 +106,7 @@ class GeometryScorer:
         self.temperature = temperature
         self.genome = SimplifiedBoreGenome(
             r_mouthpiece_m=config.r_mouthpiece_m, r_min_m=config.r_min_m,
+            r_ceiling_m=config.r_ceiling_m,
             l_endhole_m=config.l_endhole_m, wall_thickness_m=config.wall_thickness_m,
             min_hole_spacing_m=config.min_hole_spacing_m,
             min_foot_clearance_m=config.min_foot_clearance_m,
@@ -123,18 +126,16 @@ class GeometryScorer:
         return fingering, target
 
     def score(self, vector: np.ndarray, notes: Sequence[str]) -> CandidateScore:
-        """Simulate one repaired genome; simulation failures get a large finite cost."""
-        decoded = self.genome.decode(vector)
-        penalty = decoded.d_out_penalty + decoded.geometry_penalty
-        try:
-            return self._simulate(vector, notes, decoded)
-        except (ValueError, RuntimeError, ArithmeticError, np.linalg.LinAlgError):
-            errors = {note: MISSING_RESONANCE_COST_CENTS for note in notes}
-            cost = SIMULATION_FAILURE_COST + penalty
-            return CandidateScore(
-                vector.copy(), cost, cost, 0.0, decoded.d_out_penalty,
-                decoded.geometry_penalty, errors, errors.copy(), dict.fromkeys(notes),
-            )
+        """Simulate one continuous genome; snapping is reserved for final designs."""
+        decoded = self.genome.decode_genome(vector)
+        return self._simulate(vector, notes, decoded)
+
+    def score_parameters(
+        self, parameters: GenomeParameters, notes: Sequence[str]
+    ) -> CandidateScore:
+        """Simulate a physical design, typically after final grid snapping."""
+        decoded = self.genome.geometry_from_parameters(parameters)
+        return self._simulate(np.zeros(22, dtype=float), notes, decoded)
 
     def _simulate(self, vector, notes, decoded) -> CandidateScore:
         acoustic_bore = decoded.bore
@@ -187,7 +188,29 @@ class GeometryScorer:
             else:
                 error = errors[note] - errors[root]
             relative_errors[note] = error
-        pitch_cost = float(sum(normalized_pitch_costs(relative_errors).values()))
+        lower_notes = [
+            note for note in notes if note not in SECOND_REGISTER_FINGERINGS
+        ]
+        upper_notes = [
+            note for note in notes if note in SECOND_REGISTER_FINGERINGS
+        ]
+        pitch_cost_oct1 = float(sum(
+            normalized_pitch_costs(
+                {note: relative_errors[note] for note in lower_notes}
+            ).values()
+        )) if lower_notes else 0.0
+        pitch_cost_oct2 = float(sum(
+            normalized_pitch_costs(
+                {note: relative_errors[note] for note in upper_notes}
+            ).values()
+        )) if upper_notes else 0.0
+        register_weight_sum = (0.6 if lower_notes else 0.0) + (
+            0.4 if upper_notes else 0.0
+        )
+        pitch_cost = (
+            (0.6 * pitch_cost_oct1 if lower_notes else 0.0)
+            + (0.4 * pitch_cost_oct2 if upper_notes else 0.0)
+        ) / register_weight_sum
         q_reward = float(sum(normalized_q_rewards(
             {note: q_factors[note] for note in notes},
             weight=self.config.q_reward_weight, scale=self.config.q_reward_scale,
@@ -195,10 +218,12 @@ class GeometryScorer:
         cost = pitch_cost - q_reward + decoded.d_out_penalty + decoded.geometry_penalty
         if not np.isfinite(cost):
             raise ValueError("Non-finite tuning cost.")
+        resolved_q = [q for q in q_factors.values() if q is not None]
         return CandidateScore(
             vector.copy(), cost, pitch_cost, q_reward, decoded.d_out_penalty,
             decoded.geometry_penalty, {note: errors[note] for note in notes},
             relative_errors, {note: q_factors[note] for note in notes},
+            pitch_cost_oct1, pitch_cost_oct2, min(resolved_q) if resolved_q else None,
         )
 
     def evaluate(self, vector: np.ndarray, notes: Sequence[str]) -> CandidateScore:

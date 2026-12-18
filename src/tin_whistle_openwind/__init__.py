@@ -6,8 +6,22 @@ from .geometry import (
 	WhistleGeometryFactory,
 	WhistleInstrument,
 )
-from .cma_optimizer import CMAAlgorithmConfig, CMAGenerationProgress, CMAGeometryOptimizer, CMAOptimizationResult
-from .genome import SimplifiedBoreGenome
+from .cma_optimizer import (
+	BIPOPGenerationProgress,
+	BIPOPOptimizationResult,
+	CMAAlgorithmConfig,
+	evaluate_whistle,
+	extract_pareto_front,
+	make_x0_sampler,
+	run_bipop_optimization,
+)
+from .genome import (
+	GenomeParameters,
+	SimplifiedBoreGenome,
+	decode_genome,
+	encode_genome,
+	snap_geometry_to_grid,
+)
 from .keys import SUPPORTED_KEYS, WhistleKeyConfig
 from .pipeline import FinalWhistleDesign, WhistleDesignPipeline
 from .optimizer import InverseToneholeOptimizationResult, InverseToneholeOptimizer
@@ -23,9 +37,9 @@ __all__ = [
 	"EQUAL_TEMPERAMENT",
 	"FinalWhistleDesign",
 	"CMAAlgorithmConfig",
-	"CMAGenerationProgress",
-	"CMAGeometryOptimizer",
-	"CMAOptimizationResult",
+	"BIPOPGenerationProgress",
+	"BIPOPOptimizationResult",
+	"GenomeParameters",
 	"IRISH_FOLK_HYBRID",
 	"InverseToneholeOptimizationResult",
 	"InverseToneholeOptimizer",
@@ -40,4 +54,11 @@ __all__ = [
 	"WhistleGeometryFactory",
 	"WhistleInstrument",
 	"WhistleKeyConfig",
+	"decode_genome",
+	"encode_genome",
+	"evaluate_whistle",
+	"extract_pareto_front",
+	"make_x0_sampler",
+	"run_bipop_optimization",
+	"snap_geometry_to_grid",
 ]

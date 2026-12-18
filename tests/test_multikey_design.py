@@ -133,7 +133,7 @@ def test_conical_hole_survives_acoustic_offset_and_export(monkeypatch):
         0.125, hole.r_inner_m, hole.r_outer_m, hole.wall_thickness_m,
     ])
     pipeline = WhistleDesignPipeline("Soprano_D")
-    pipeline.cma_result = SimpleNamespace(
+    pipeline.bipop_result = SimpleNamespace(
         bore=bore, layout=layout,
     )
     design = pipeline.finalize(bore, layout)
@@ -163,6 +163,14 @@ def test_pipeline_stage_outputs(record_property):
     stage_1_bore = bore
     assert pipeline.tonehole_result is not None
     bore = pipeline.tonehole_result.bore
+    from tin_whistle_openwind.genome import SimplifiedBoreGenome
+
+    seed_codec = SimplifiedBoreGenome()
+    seed_vector = seed_codec.from_geometry(bore, holes)
+    roundtrip_seed = seed_codec.decode_genome(seed_vector)
+    assert roundtrip_seed.parameters.positions_m == pytest.approx(
+        [hole.position_m for hole in holes.holes], abs=1e-10
+    )
     assert isinstance(bore, TaperedBoreGeometry)
     assert bore.length_m != pytest.approx(stage_1_bore.length_m)
     assert 0.95 * stage_1_bore.length_m <= bore.length_m <= 1.05 * stage_1_bore.length_m
@@ -240,28 +248,16 @@ def test_pipeline_uses_requested_mouthpiece_through_all_stages(monkeypatch):
         optimized_mouthpieces.append((mouthpiece, chimney_height_m))
         return SimpleNamespace(layout=layout, bore=bore)
 
-    class FakeCMAOptimizer:
-        def __init__(self, key_config, temperament, **kwargs):
-            self.bore = bore
-            self.layout = layout
-
-        def seed_from_geometry(self, seed_bore, seed_layout):
-            pass
-
-        def optimize(self, **kwargs):
-            return SimpleNamespace(
-                bore=self.bore,
-                layout=self.layout,
-            )
-
     monkeypatch.setattr(pipeline_module, "optimize_length_endhole", fake_optimize_length_endhole)
     monkeypatch.setattr(pipeline_module, "optimize_toneholes", fake_optimize_toneholes)
     monkeypatch.setattr(
-        pipeline_module, "CMAGeometryOptimizer", FakeCMAOptimizer
+        pipeline_module,
+        "run_bipop_optimization",
+        lambda *_args, **_kwargs: SimpleNamespace(bore=bore, layout=layout),
     )
     pipeline.run_stage_1_length_endhole_optimization()
     pipeline.run_stage_2_tonehole_optimization(bore, chimney_height_m=0.0022)
-    pipeline.run_cma_refinement(bore, layout)
+    pipeline.run_bipop_optimization(bore, layout)
     design = pipeline.finalize(bore, layout)
 
     assert optimized_mouthpieces == [

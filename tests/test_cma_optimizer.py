@@ -1,20 +1,29 @@
 from __future__ import annotations
 
+import os
+import time
+from types import SimpleNamespace
+
 import numpy as np
 import pytest
 
-import tin_whistle_openwind.cma_optimizer as cma_module
+import tin_whistle_openwind.scoring as scoring_module
 from tin_whistle_openwind.cma_optimizer import (
+    BIPOPGeometryOptimizer,
     CMAAlgorithmConfig,
-    CMAOptimizationResult,
-    CMAGeometryOptimizer,
+    evaluate_whistle,
+    extract_pareto_front,
+    make_x0_sampler,
 )
-from tin_whistle_openwind.geometry import ConicalTonehole, TaperedBoreGeometry
 from tin_whistle_openwind.genome import (
-    LOWER, N_PARAMETERS, UPPER, SimplifiedBoreGenome,
+    N_PARAMETERS,
+    GenomeParameters,
+    SimplifiedBoreGenome,
+    decode_genome,
+    encode_genome,
+    snap_geometry_to_grid,
 )
 from tin_whistle_openwind.keys import SUPPORTED_KEYS, pipe_length_m
-from tin_whistle_openwind.optimizer import ToneholeLayout
 from tin_whistle_openwind.scoring import CandidateScore
 from tin_whistle_openwind.tuning import IRISH_FOLK_HYBRID
 
@@ -23,368 +32,387 @@ KEY = SUPPORTED_KEYS["Soprano_D"]
 
 def make_genome() -> SimplifiedBoreGenome:
     return SimplifiedBoreGenome(
-        r_mouthpiece_m=0.0065, r_min_m=0.004, l_endhole_m=0.020, wall_thickness_m=0.0027,
-        min_hole_spacing_m=0.018, min_foot_clearance_m=0.030, target_max_d_out_m=0.006,
-        d_out_penalty_weight=5.0,
+        r_mouthpiece_m=0.0065,
+        r_min_m=0.004,
+        r_ceiling_m=0.0075,
+        l_endhole_m=0.020,
+        wall_thickness_m=0.0022,
+        min_hole_spacing_m=0.018,
+        min_foot_clearance_m=0.030,
     )
 
 
-def test_genome_has_22_parameters():
-    assert N_PARAMETERS == 22
-    assert LOWER.shape == UPPER.shape == (22,)
-
-
-def test_default_decode_is_non_widening_with_valid_holes():
-    genome = make_genome()
-    vector = genome.default_vector(pipe_length_m(KEY))
-    decoded = genome.decode(vector)
-    radii = [r for _, r in decoded.bore.segments]
-    assert len(radii) == 4
-    assert radii[0] == pytest.approx(0.0065)
-    assert all(a >= b for a, b in zip(radii, radii[1:]))
-    assert min(radii) >= 0.004 - 1e-12
-    holes = decoded.layout.holes
-    assert len(holes) == 6
-    for hole in holes:
-        assert hole.r_inner_m >= hole.r_outer_m
-        assert hole.wall_thickness_m == pytest.approx(0.0027)
-        assert not hasattr(hole, "bevel_deg")
-    positions = [h.position_m for h in holes]
-    assert positions == sorted(positions)
-    assert positions[2] < decoded.x_split_m < positions[3]
-
-
-def test_seed_geometry_sets_fixed_wall_thickness():
-    bore = TaperedBoreGeometry.cylindrical("seed", 0.0065, 0.221)
-    layout = ToneholeLayout([
-        ConicalTonehole("L1", 0.080, 0.0028, 0.0033, 0.0022),
-        ConicalTonehole("L2", 0.100, 0.0028, 0.0033, 0.0022),
-        ConicalTonehole("L3", 0.120, 0.0028, 0.0033, 0.0022),
-        ConicalTonehole("R1", 0.140, 0.0028, 0.0033, 0.0022),
-        ConicalTonehole("R2", 0.160, 0.0028, 0.0033, 0.0022),
-        ConicalTonehole("R3", 0.180, 0.0028, 0.0033, 0.0022),
-    ])
-    optimizer = CMAGeometryOptimizer(
-        KEY,
-        IRISH_FOLK_HYBRID,
-        config=CMAAlgorithmConfig(wall_thickness_m=0.0027),
+def make_seed(genome: SimplifiedBoreGenome):
+    parameters = GenomeParameters(
+        body_length_m=0.221,
+        bore_radii_m=(0.0068, 0.0061, 0.0058),
+        positions_m=(0.060, 0.085, 0.110, 0.111, 0.136, 0.161),
+        r_outer_m=(0.0028,) * 6,
+        r_inner_m=(0.0033,) * 6,
     )
+    decoded = genome.geometry_from_parameters(parameters)
+    return decoded.bore, decoded.layout
 
-    optimizer.seed_from_geometry(bore, layout)
 
-    assert optimizer.config.wall_thickness_m == pytest.approx(0.0022)
-    decoded = optimizer.genome.decode(optimizer.seed_vector)
-    assert all(
-        hole.wall_thickness_m == pytest.approx(0.0022)
-        for hole in decoded.layout.holes
+def test_genome_is_22_normalized_parameters_and_supports_openwind_seed_roundtrip():
+    genome = make_genome()
+    bore, layout = make_seed(genome)
+
+    encoded = encode_genome((bore, layout), genome)
+    decoded = decode_genome(encoded, genome)
+
+    assert encoded.shape == (N_PARAMETERS,)
+    assert np.all((0.0 <= encoded) & (encoded <= 1.0))
+    np.testing.assert_allclose(
+        encode_genome(decoded, genome), encoded, rtol=0.0, atol=1e-10
     )
-
-
-def test_cost_reduction_decomposition_separates_pitch_q_and_penalties():
-    result = object.__new__(CMAOptimizationResult)
-    result.initial_cost = 100.0
-    result.final_cost = 60.0
-    result.initial_pitch_cost = 80.0
-    result.final_pitch_cost = 50.0
-    result.initial_q_reward = 1.0
-    result.final_q_reward = 2.0
-    result.initial_d_out_penalty = 21.0
-    result.final_d_out_penalty = 12.0
-    result.initial_geometry_penalty = 0.0
-    result.final_geometry_penalty = 0.0
-
-    assert result.cost_reduction == pytest.approx(40.0)
-    assert result.pitch_cost_reduction == pytest.approx(30.0)
-    assert result.q_reward_increase == pytest.approx(1.0)
-    assert result.penalty_reduction == pytest.approx(9.0)
-    assert sum(result.cost_reduction_decomposition.values()) == pytest.approx(40.0)
-
-
-def test_decode_enforces_four_millimeter_bore_radius_floor():
-    genome = make_genome()
-    vector = genome.default_vector(pipe_length_m(KEY))
-    vector[1:4] = 1.0
-
-    decoded = genome.decode(vector)
-
-    assert [radius for _, radius in decoded.bore.segments[1:]] == pytest.approx(
-        [0.004, 0.004, 0.004]
+    np.testing.assert_allclose(decoded.bore.segments, bore.segments, atol=1e-12)
+    np.testing.assert_allclose(
+        [hole.position_m for hole in decoded.layout.holes],
+        [hole.position_m for hole in layout.holes],
+        atol=1e-12,
     )
+    assert decoded.parameters.bore_radii_m == pytest.approx((0.0068, 0.0061, 0.0058))
+    assert decoded.layout.holes[0].wall_thickness_m == pytest.approx(0.0022)
 
 
-def test_decode_caps_inner_hole_diameter_at_eight_millimeters():
+def test_random_genomes_always_decode_to_valid_geometry():
     genome = make_genome()
-    vector = genome.default_vector(pipe_length_m(KEY))
-    vector[10:22] = 1.0
+    rng = np.random.default_rng(42)
 
-    decoded = genome.decode(vector)
-
-    assert max(hole.r_inner_m for hole in decoded.layout.holes) == pytest.approx(0.004)
-    assert all(hole.r_inner_m >= hole.r_outer_m for hole in decoded.layout.holes)
-
-
-def test_repair_enforces_bounds_and_spacing():
-    genome = make_genome()
-    rng = np.random.default_rng(0)
-    for _ in range(20):
-        repaired = genome.repair(rng.random(N_PARAMETERS))
-        assert np.all(repaired >= 0) and np.all(repaired <= 1)
-        np.testing.assert_allclose(genome.repair(repaired), repaired)
-        decoded = genome.decode(repaired)
-        positions = [h.position_m for h in decoded.layout.holes]
+    for vector in rng.uniform(0.0, 1.0, size=(1000, N_PARAMETERS)):
+        parameters = genome.parameters_from_genome(vector)
+        positions = np.asarray(parameters.positions_m)
         gaps = np.diff(positions)
-        assert np.all(gaps >= 0.001 - 1e-9)
+
+        assert 0.004 <= min(parameters.bore_radii_m)
+        assert max(parameters.bore_radii_m) <= 0.0075
+        assert positions[0] >= 0.020
+        assert positions[-1] <= parameters.body_length_m - 0.030
+        assert np.all(gaps >= genome.gaps_m - 1e-12)
+        assert np.all(np.asarray(parameters.r_outer_m) <= parameters.r_inner_m)
+        assert max(parameters.r_inner_m) <= 0.004
 
 
-def test_d_out_penalty_is_soft_and_quadratic():
-    genome = make_genome()
-    assert genome.d_out_penalty(np.full(6, 0.003)) == 0.0
-    small = genome.d_out_penalty(np.full(6, 0.0035))
-    large = genome.d_out_penalty(np.full(6, 0.004))
-    assert 0 < small < large
-
-
-def test_encode_decode_round_trip():
+def test_direct_bore_genes_allow_widening_and_hole_inner_genes_have_full_range():
     genome = make_genome()
     vector = genome.default_vector(pipe_length_m(KEY))
-    decoded = genome.decode(vector)
-    again = genome.from_geometry(decoded.bore, decoded.layout)
-    np.testing.assert_allclose(again, genome.repair(again))
-    redecoded = genome.decode(again)
-    assert [h.position_m for h in redecoded.layout.holes] == pytest.approx(
-        [h.position_m for h in decoded.layout.holes], abs=1e-3
+    vector[1:4] = (1.0, 0.5, 0.0)
+    vector[10:16] = 0.5
+    vector[16:22] = 1.0
+
+    decoded = genome.decode_genome(vector)
+
+    assert decoded.parameters.bore_radii_m == pytest.approx((0.0075, 0.00575, 0.004))
+    assert all(
+        hole.r_inner_m == pytest.approx(0.004) for hole in decoded.layout.holes
     )
+
+
+def test_grid_snapping_preserves_constraints_and_uses_requested_resolutions():
+    genome = make_genome()
+    parameters = genome.parameters_from_genome(
+        np.random.default_rng(7).uniform(0.05, 0.95, size=N_PARAMETERS)
+    )
+
+    snapped = snap_geometry_to_grid(parameters, genome)
+
+    assert snapped.body_length_m * 10000 == pytest.approx(
+        round(snapped.body_length_m * 10000)
+    )
+    assert np.asarray(snapped.bore_radii_m) * 10000 == pytest.approx(
+        np.round(np.asarray(snapped.bore_radii_m) * 10000)
+    )
+    assert np.asarray(snapped.r_outer_m) * 20000 == pytest.approx(
+        np.round(np.asarray(snapped.r_outer_m) * 20000)
+    )
+    assert np.all(np.diff(snapped.positions_m) >= genome.gaps_m - 1e-12)
+    assert np.all(np.asarray(snapped.r_inner_m) >= snapped.r_outer_m)
+
+
+def test_x0_sampler_uses_seed_once_then_random_restart_centers():
+    seed = np.linspace(0.0, 1.0, N_PARAMETERS)
+    sample = make_x0_sampler(seed, random_seed=3)
+
+    np.testing.assert_array_equal(sample(), seed)
+    restart = sample()
+    assert restart.shape == (N_PARAMETERS,)
+    assert np.all((restart >= 0.1) & (restart <= 0.9))
+
+
+def test_pareto_front_uses_four_objectives_and_excludes_dominated_candidates():
+    archive = [
+        {
+            "vector": [0.1],
+            "pitch_cost_oct1": 1.0,
+            "pitch_cost_oct2": 4.0,
+            "q_reward": 2.0,
+            "penalties": 3.0,
+        },
+        {
+            "vector": [0.2],
+            "pitch_cost_oct1": 2.0,
+            "pitch_cost_oct2": 1.0,
+            "q_reward": 3.0,
+            "penalties": 1.0,
+        },
+        {
+            "vector": [0.3],
+            "pitch_cost_oct1": 2.0,
+            "pitch_cost_oct2": 4.0,
+            "q_reward": 1.0,
+            "penalties": 4.0,
+        },
+    ]
+
+    front = extract_pareto_front(archive)
+
+    assert [candidate["vector"] for candidate in front] == [[0.1], [0.2]]
 
 
 class FakeScorer:
-    def __init__(self, genome):
+    def __init__(self, genome: SimplifiedBoreGenome, *, fail: bool = False):
         self.genome = genome
-        self.cache = {}
-        self.evaluations = 0
-        self.key_config = KEY
-        self.tuning = IRISH_FOLK_HYBRID
-        self.mouthpiece = None
-        self.temperature = 20.0
+        self.fail = fail
 
-    def score(self, vector, notes):
-        cost = float(np.sum((vector - 0.5) ** 2))
-        return CandidateScore(vector.copy(), cost, cost, 0.0, 0.0, 0.0, {"Degree_1": 0.0})
-
-    def evaluate(self, vector, notes):
+    def evaluate(self, vector, _notes):
+        if self.fail:
+            raise RuntimeError("simulated acoustic failure")
         vector = self.genome.repair(vector)
-        key = cma_module.vector_key(vector)
-        if key not in self.cache:
-            self.cache[key] = self.score(vector, notes)
-            self.evaluations += 1
-        return self.cache[key]
+        params = self.genome.parameters_from_genome(vector)
+        geometry = self.genome.geometry_from_parameters(params)
+        pitch_oct1 = float(vector[0])
+        pitch_oct2 = float(vector[1])
+        q_reward = float(vector[2])
+        cost = 0.6 * pitch_oct1 + 0.4 * pitch_oct2 - q_reward
+        return CandidateScore(
+            vector=vector.copy(),
+            cost=cost,
+            pitch_cost=0.6 * pitch_oct1 + 0.4 * pitch_oct2,
+            q_reward=q_reward,
+            d_out_penalty=geometry.d_out_penalty,
+            geometry_penalty=geometry.geometry_penalty,
+            errors={"Degree_1": float(vector[0])},
+            relative_errors={"Degree_1": float(vector[0])},
+            q_factors={"Degree_1": 10.0},
+            pitch_cost_oct1=pitch_oct1,
+            pitch_cost_oct2=pitch_oct2,
+            q_min=10.0,
+        )
+
+    def score_parameters(self, parameters, _notes):
+        vector = self.genome.encode_genome(parameters)
+        return self.evaluate(vector, ("Degree_1",))
 
 
-def run_fake(monkeypatch, **overrides):
-    config = CMAAlgorithmConfig(
-        population_size=6, generations=5, max_evaluations=1000, workers=1,
-        random_seed=3, include_second_register=False, **overrides,
-    )
-    optimizer = CMAGeometryOptimizer(KEY, IRISH_FOLK_HYBRID, config=config)
-    monkeypatch.setattr(optimizer, "_scorer", FakeScorer(optimizer.genome))
-    return optimizer.optimize(notes=["Degree_1"])
+class ParallelScorer(FakeScorer):
+    def evaluate(self, vector, notes):
+        time.sleep(0.02)
+        if vector[0] > 0.6:
+            raise RuntimeError("test rejection")
+        score = super().evaluate(vector, notes)
+        score.q_min = float(os.getpid())
+        return score
 
 
-def test_cma_is_reproducible_and_improves(monkeypatch):
-    first = run_fake(monkeypatch)
-    second = run_fake(monkeypatch)
-    np.testing.assert_array_equal(first.vector, second.vector)
-    assert first.final_cost <= first.initial_cost
-    assert len(first.vector) == 22
-
-
-def test_each_generation_includes_previous_best(monkeypatch):
-    class RecordingStrategy:
-        def __init__(self, _mean, sigma, options):
-            self.sigma = sigma
-            self.population_size = options["popsize"]
-            self.rng = np.random.default_rng(10)
-            self.populations = []
-            self.stop_conditions_ignored = []
-
-        def stop(self, ignore_list=()):
-            self.stop_conditions_ignored.append(ignore_list)
-            conditions = {"tolfunhist": "flat incumbent history"}
-            return {key: value for key, value in conditions.items() if key not in ignore_list}
-
-        def ask(self):
-            return self.rng.random((self.population_size, N_PARAMETERS)).tolist()
-
-        def tell(self, samples, _costs):
-            self.populations.append([sample.copy() for sample in samples])
-
-    config = CMAAlgorithmConfig(
-        population_size=6, generations=4, max_evaluations=1000, workers=1,
-        random_seed=3, include_second_register=False,
-    )
-    optimizer = CMAGeometryOptimizer(KEY, IRISH_FOLK_HYBRID, config=config)
-    scorer = FakeScorer(optimizer.genome)
-    monkeypatch.setattr(optimizer, "_scorer", scorer)
-    strategies = []
-
-    def make_strategy(*args):
-        strategy = RecordingStrategy(*args)
-        strategies.append(strategy)
-        return strategy
-
-    monkeypatch.setattr(cma_module.cma, "CMAEvolutionStrategy", make_strategy)
-    optimizer.optimize(notes=["Degree_1"])
-
-    populations = strategies[0].populations
-    assert len(populations) == config.generations
-    assert strategies[0].stop_conditions_ignored == [("tolfunhist",)] * config.generations
-    previous_best = optimizer.seed_vector
-    for population in populations:
-        assert len(population) == config.population_size
-        np.testing.assert_allclose(population[-1], previous_best)
-        previous_best = min(
-            [scorer.evaluate(sample, ("Degree_1",)) for sample in population],
-            key=lambda score: score.cost,
-        ).vector
-
-
-def test_resume_can_override_local_refinement_passes(monkeypatch):
-    class RecordingStrategy:
-        def __init__(self, _mean, sigma, options):
-            self.sigma = sigma
-            self.population_size = options["popsize"]
-            self.rng = np.random.default_rng(10)
-            self.stop_calls = []
-            self.sigma_at_stop = []
-
-        def stop(self, ignore_list=()):
-            self.stop_calls.append(ignore_list)
-            self.sigma_at_stop.append(self.sigma)
-            if len(self.stop_calls) == 1:
-                return {}
-            conditions = {"tolflatfitness": "flat population"}
-            return {key: value for key, value in conditions.items() if key not in ignore_list}
-
-        def ask(self):
-            return self.rng.random((self.population_size, N_PARAMETERS)).tolist()
-
-        def tell(self, _samples, _costs):
-            pass
-
-    config = CMAAlgorithmConfig(
-        population_size=6, generations=1, max_evaluations=1000, workers=1,
-        random_seed=3, include_second_register=False, local_refinement_passes=0,
-    )
-    optimizer = CMAGeometryOptimizer(KEY, IRISH_FOLK_HYBRID, config=config)
-    monkeypatch.setattr(optimizer, "_scorer", FakeScorer(optimizer.genome))
-    monkeypatch.setattr(cma_module.cma, "CMAEvolutionStrategy", RecordingStrategy)
-    refinement_passes = []
-    refine = optimizer._refine
-
-    def record_refinement(best, notes, executor, passes, evaluation_limit):
-        refinement_passes.append(passes)
-        return refine(best, notes, executor, passes, evaluation_limit)
-
-    monkeypatch.setattr(optimizer, "_refine", record_refinement)
-    optimizer.optimize(notes=["Degree_1"])
-    refinement_passes.clear()
-
-    result = optimizer.optimize(
-        notes=["Degree_1"], resume=True, resume_sigma=0.1, local_refinement_passes=2
-    )
-
-    assert result.resumed
-    assert refinement_passes == [2, 1]
-    assert optimizer._session is not None
-    strategy = optimizer._session.strategy
-    assert strategy.stop_calls == [("tolfunhist",), ("tolfunhist", "tolflatfitness")]
-    assert strategy.sigma_at_stop == pytest.approx([config.sigma, 0.1])
-
-
-def test_generation_progress_reports_local_refinement(monkeypatch):
-    config = CMAAlgorithmConfig(
-        population_size=6, generations=1, max_evaluations=1000, workers=1,
-        random_seed=3, include_second_register=False, local_refinement_passes=1,
-    )
-    optimizer = CMAGeometryOptimizer(KEY, IRISH_FOLK_HYBRID, config=config)
-    monkeypatch.setattr(optimizer, "_scorer", FakeScorer(optimizer.genome))
-    progress = []
-
-    optimizer.optimize(notes=["Degree_1"], diagnostics_callback=progress.append)
-
-    assert len(progress) == 1
-    assert progress[0].local_refinement_passes_completed == 1
-    assert progress[0].local_refinement_evaluations > 0
-
-
-def test_pipeline_can_change_local_refinement_passes_when_resuming(monkeypatch):
-    import tin_whistle_openwind.pipeline as pipeline_module
-    from tin_whistle_openwind.pipeline import WhistleDesignPipeline
-
-    class RecordingOptimizer:
-        def __init__(self, *args, config, **kwargs):
-            self.refinement_passes = []
-
-        def seed_from_geometry(self, _bore, _layout):
-            pass
-
-        def optimize(self, **kwargs):
-            self.refinement_passes.append(kwargs["local_refinement_passes"])
-            return object()
-
-    monkeypatch.setattr(pipeline_module, "CMAGeometryOptimizer", RecordingOptimizer)
-    pipeline = WhistleDesignPipeline("Soprano_D", mouthpiece_name="MouthpieceDN16V2")
+def test_objective_returns_nan_for_simulation_failures_without_archiving():
     genome = make_genome()
-    decoded = genome.decode(genome.default_vector(pipe_length_m(KEY)))
+    archive = []
+
+    cost = evaluate_whistle(
+        genome.default_vector(pipe_length_m(KEY)),
+        FakeScorer(genome, fail=True),
+        ("Degree_1",),
+        archive,
+    )
+
+    assert np.isnan(cost)
+    assert archive == []
+
+
+def test_scoring_preserves_separate_octave_costs_and_sixty_forty_scalar_split(monkeypatch):
+    errors = iter((0.0, 10.0, 0.0, 20.0))
+
+    class FakeModel:
+        def __init__(self, *_args, **_kwargs):
+            pass
+
+        def response(self, _fingering, target, **_kwargs):
+            cents = next(errors)
+            return SimpleNamespace(
+                admittance=np.array([0.0, 1.0, 0.0]),
+                peak_frequency_hz=target * 2.0 ** (cents / 1200.0),
+                frequencies_hz=np.array([1.0, 2.0, 3.0]),
+                impedance=np.ones(3, dtype=complex),
+            )
+
+    monkeypatch.setattr(scoring_module, "OpenWInDToneholeModel", FakeModel)
+    monkeypatch.setattr(
+        scoring_module,
+        "resonance_peak_rows",
+        lambda *_args, **_kwargs: [{"Peak (Hz)": 1.0, "Q": 100.0}],
+    )
     config = CMAAlgorithmConfig(
-        population_size=6, generations=1, max_evaluations=100, workers=1,
-        include_second_register=False, local_refinement_passes=0,
+        include_second_register=True,
+        q_reward_weight=0.0,
     )
-
-    pipeline.run_cma_refinement(decoded.bore, decoded.layout, config=config)
-    pipeline.run_cma_refinement(
-        decoded.bore,
-        decoded.layout,
-        config=CMAAlgorithmConfig(
-            population_size=6, generations=1, max_evaluations=100, workers=1,
-            include_second_register=False, local_refinement_passes=1,
-        ),
-        resume=True,
-        local_refinement_passes=1,
-    )
-
-    assert pipeline._cma_optimizer.refinement_passes == [0, 1]
-
-
-def test_cma_respects_evaluation_budget(monkeypatch):
-    config = CMAAlgorithmConfig(
-        population_size=6, generations=50, max_evaluations=20, workers=1,
-        random_seed=3, include_second_register=False,
-    )
-    optimizer = CMAGeometryOptimizer(KEY, IRISH_FOLK_HYBRID, config=config)
-    monkeypatch.setattr(optimizer, "_scorer", FakeScorer(optimizer.genome))
-    result = optimizer.optimize(notes=["Degree_1"])
-    assert result.stop_reason == "evaluation_budget"
-    assert result.evaluations - result.local_refinement_evaluations <= 20 + 1
-
-
-def test_logbook_is_written(monkeypatch, tmp_path):
-    result = run_fake(monkeypatch, logbook_directory=tmp_path)
-    import json
-    data = json.loads(result.logbook_path.read_text())
-    assert data["schema_version"] == 5
-    assert data["local_refinement_passes_per_generation"] == 0
-    assert "x_split_m" in data and "d_out_penalty" in data
-    assert all("angle" not in key for hole in data["holes"] for key in hole)
-
-
-def test_real_decoded_geometry_simulates():
-    from tin_whistle_openwind.geometry import WhistleGeometryFactory
-    from tin_whistle_openwind.scoring import GeometryScorer
-
-    mouthpiece = WhistleGeometryFactory().load_mouthpiece("MouthpieceDN16V2")
-    config = CMAAlgorithmConfig(include_second_register=False)
-    scorer = GeometryScorer(KEY, IRISH_FOLK_HYBRID, mouthpiece, config, 20.0)
+    scorer = scoring_module.GeometryScorer(KEY, IRISH_FOLK_HYBRID, None, config)
     vector = scorer.genome.default_vector(pipe_length_m(KEY))
-    score = scorer.evaluate(vector, ("Degree_1",))
-    assert score.cost < 1e6
-    assert "Degree_1" in score.errors
+
+    score = scorer.score(
+        vector,
+        ("Degree_1", "Degree_2", "Octave_Degree_1", "Octave_Degree_2"),
+    )
+
+    assert score.pitch_cost_oct1 == pytest.approx(100.0 / 11.0)
+    assert score.pitch_cost_oct2 == pytest.approx(400.0 / 11.0)
+    assert score.pitch_cost == pytest.approx(
+        0.6 * score.pitch_cost_oct1 + 0.4 * score.pitch_cost_oct2
+    )
+
+
+def test_bipop_smoke_respects_global_budget_and_returns_snapped_pareto_result():
+    genome = make_genome()
+    seed_bore, seed_layout = make_seed(genome)
+    config = CMAAlgorithmConfig(
+        max_evaluations=20,
+        population_size=4,
+        sigma0=0.25,
+        restarts=9,
+        bipop=True,
+        random_seed=3,
+        include_second_register=False,
+        wall_thickness_m=0.0022,
+    )
+    optimizer = BIPOPGeometryOptimizer(KEY, IRISH_FOLK_HYBRID, config=config)
+    optimizer.scorer = FakeScorer(optimizer.genome)
+
+    result = optimizer.run_bipop_optimization(seed_bore, seed_layout, notes=("Degree_1",))
+
+    assert result.evaluations <= config.max_evaluations
+    assert result.valid_candidates > 0
+    assert result.validation_evaluations > 0
+    assert result.pareto_front
+    assert {
+        "pitch_cost_oct1",
+        "pitch_cost_oct2",
+        "q_reward",
+        "penalties",
+        "Q_min",
+    }.issubset(result.pareto_front[0])
+    assert result.bore.length_m * 10000 == pytest.approx(
+        round(result.bore.length_m * 10000)
+    )
+
+
+def test_parallel_resampling_budget_progress_and_cma_plot():
+    import cma
+    import matplotlib
+
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
+    genome = make_genome()
+    bore, layout = make_seed(genome)
+    config = CMAAlgorithmConfig(
+        max_evaluations=27,
+        population_size=4,
+        workers=2,
+        random_seed=3,
+        include_second_register=False,
+    )
+    optimizer = BIPOPGeometryOptimizer(KEY, IRISH_FOLK_HYBRID, config=config)
+    optimizer.scorer = ParallelScorer(optimizer.genome)
+    progress = []
+    figure = plt.figure()
+
+    def report(item):
+        progress.append(item)
+        cma.plot(item.plot_prefix, fig=figure.number)
+        figure.canvas.draw()
+
+    try:
+        result = optimizer.run_bipop_optimization(
+            bore, layout, notes=("Degree_1",), progress_callback=report
+        )
+    finally:
+        plt.close(figure)
+
+    assert result.evaluations == config.max_evaluations
+    assert result.invalid_candidates > 0
+    assert result.valid_candidates + result.invalid_candidates == result.evaluations
+    assert len({candidate["Q_min"] for candidate in result.pareto_archive}) == 2
+    assert progress
+    start = 1
+    for item in progress:
+        generation = result.pareto_archive[start:item.valid_candidates]
+        assert len(generation) == item.population_size
+        assert item.mean_cost == pytest.approx(
+            np.mean([candidate["total_cost"] for candidate in generation])
+        )
+        start = item.valid_candidates
+
+
+def test_parallel_openwind_smoke():
+    from tin_whistle_openwind.geometry import WhistleGeometryFactory
+
+    genome = make_genome()
+    bore, layout = make_seed(genome)
+    mouthpiece = WhistleGeometryFactory().load_mouthpiece("MouthpieceDN16V2")
+    config = CMAAlgorithmConfig(
+        max_evaluations=5,
+        population_size=2,
+        workers=2,
+        random_seed=3,
+        include_second_register=False,
+    )
+    optimizer = BIPOPGeometryOptimizer(
+        KEY, IRISH_FOLK_HYBRID, mouthpiece=mouthpiece, config=config
+    )
+
+    result = optimizer.run_bipop_optimization(bore, layout, notes=("Degree_1",))
+
+    assert result.valid_candidates > 0
+    assert result.evaluations <= config.max_evaluations
+    assert result.pareto_front
+    assert "Degree_1" in result.cent_errors
+
+
+def test_progress_plot_remains_available_across_bipop_restarts(monkeypatch):
+    import cma
+    import matplotlib
+
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
+    original_fmin2 = cma.fmin2
+
+    def short_runs(*args, **kwargs):
+        kwargs["options"]["maxiter"] = 1
+        return original_fmin2(*args, **kwargs)
+
+    monkeypatch.setattr(cma, "fmin2", short_runs)
+    genome = make_genome()
+    bore, layout = make_seed(genome)
+    config = CMAAlgorithmConfig(
+        max_evaluations=30, population_size=4, workers=2, random_seed=3
+    )
+    optimizer = BIPOPGeometryOptimizer(KEY, IRISH_FOLK_HYBRID, config=config)
+    optimizer.scorer = FakeScorer(optimizer.genome)
+    generations = []
+    figure = plt.figure()
+
+    def report(item):
+        generations.append(item.generation)
+        cma.plot(item.plot_prefix, fig=figure.number)
+
+    try:
+        result = optimizer.run_bipop_optimization(
+            bore, layout, notes=("Degree_1",), progress_callback=report
+        )
+    finally:
+        plt.close(figure)
+
+    assert len(generations) >= 2
+    assert generations == list(range(1, len(generations) + 1))
+    assert result.evaluations <= config.max_evaluations
