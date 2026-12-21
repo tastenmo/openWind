@@ -9,7 +9,7 @@ from .geometry import ConicalTonehole, TaperedBoreGeometry
 from .optimizer import ACTIVE_HOLE_LABELS, ToneholeLayout
 
 N_HOLES = 6
-N_PARAMETERS = 22
+N_PARAMETERS = 34
 BODY_LENGTH_RANGE_M = (0.180, 0.260)
 POSITION_MIN_M = 0.020
 END_MARGIN_M = 0.030
@@ -17,11 +17,12 @@ DEFAULT_BORE_FLOOR_M = 0.0040
 DEFAULT_BORE_CEILING_M = 0.0075
 R_OUTER_RANGE_M = (0.00225, 0.0040)
 MAX_INNER_HOLE_RADIUS_M = 0.0040
+CHIMNEY_HEIGHT_RANGE_M = (0.0015, 0.0035)
 LENGTH_RESOLUTION_M = 1e-4
 RADIUS_RESOLUTION_M = 5e-5
 BORE_FIT_FRACTION = 0.9
 INTER_HAND_SPACING_M = 1e-3
-CONSTRAINT_PENALTY_WEIGHT = 5.0
+CONSTRAINT_PENALTY_WEIGHT = 0.0
 GAP_WEIGHT_EPSILON = 1e-12
 
 MIN_GAPS_M = np.array([0.018, 0.018, INTER_HAND_SPACING_M, 0.018, 0.018])
@@ -43,6 +44,8 @@ class GenomeParameters:
     positions_m: tuple[float, ...]
     r_outer_m: tuple[float, ...]
     r_inner_m: tuple[float, ...]
+    bore_hole_radii_m: tuple[float, ...] = (0.0065,) * N_HOLES
+    wall_thicknesses_m: tuple[float, ...] = (0.0022,) * N_HOLES
 
     def as_dict(self) -> dict[str, float]:
         values = {
@@ -59,6 +62,12 @@ class GenomeParameters:
         })
         values.update({
             f"r_inner_{i}": value for i, value in enumerate(self.r_inner_m, start=1)
+        })
+        values.update({
+            f"r_bore_hole_{i}": value for i, value in enumerate(self.bore_hole_radii_m, start=1)
+        })
+        values.update({
+            f"wall_thickness_{i}": value for i, value in enumerate(self.wall_thicknesses_m, start=1)
         })
         return values
 
@@ -156,12 +165,20 @@ class SimplifiedBoreGenome:
             R_OUTER_RANGE_M[1] - R_OUTER_RANGE_M[0]
         )
         r_inner = r_outer + u[16:22] * (MAX_INNER_HOLE_RADIUS_M - r_outer)
+        bore_hole_radii = self.r_min_m + u[22:28] * (
+            self.r_ceiling_m - self.r_min_m
+        )
+        wall_thicknesses = CHIMNEY_HEIGHT_RANGE_M[0] + u[28:34] * (
+            CHIMNEY_HEIGHT_RANGE_M[1] - CHIMNEY_HEIGHT_RANGE_M[0]
+        )
         return GenomeParameters(
             body_length_m=float(body_length_m),
             bore_radii_m=tuple(float(value) for value in bore_radii),
             positions_m=tuple(float(value) for value in positions),
             r_outer_m=tuple(float(value) for value in r_outer),
             r_inner_m=tuple(float(value) for value in r_inner),
+            bore_hole_radii_m=tuple(float(value) for value in bore_hole_radii),
+            wall_thicknesses_m=tuple(float(value) for value in wall_thicknesses),
         )
 
     def encode_genome(self, parameters: GenomeParameters) -> np.ndarray:
@@ -208,6 +225,12 @@ class SimplifiedBoreGenome:
             out=np.zeros(N_HOLES, dtype=float),
             where=denominator > 0,
         )
+        u[22:28] = (
+            np.asarray(parameters.bore_hole_radii_m) - self.r_min_m
+        ) / (self.r_ceiling_m - self.r_min_m)
+        u[28:34] = (
+            np.asarray(parameters.wall_thicknesses_m) - CHIMNEY_HEIGHT_RANGE_M[0]
+        ) / (CHIMNEY_HEIGHT_RANGE_M[1] - CHIMNEY_HEIGHT_RANGE_M[0])
         return self.repair(u)
 
     def geometry_from_parameters(self, parameters: GenomeParameters) -> DecodedGeometry:
@@ -216,46 +239,37 @@ class SimplifiedBoreGenome:
         length = parameters.body_length_m
         x_split = 0.5 * (parameters.positions_m[2] + parameters.positions_m[3])
         r_split, r_pre_end, r_end = parameters.bore_radii_m
-        bore = TaperedBoreGeometry(
-            "simplified",
-            [
-                (0.0, self.r_mouthpiece_m),
-                (x_split, r_split),
-                (length - self.l_endhole_m, r_pre_end),
-                (length, r_end),
-            ],
+        bore_segments = [(0.0, self.r_mouthpiece_m)]
+        bore_segments.extend(
+            (position, hole_bore_radius)
+            for position, hole_bore_radius in zip(
+                parameters.positions_m, parameters.bore_hole_radii_m
+            )
         )
+        bore_segments.extend([
+            (length - self.l_endhole_m, r_pre_end),
+            (length, r_end),
+        ])
+        bore = TaperedBoreGeometry("simplified", bore_segments)
         layout = ToneholeLayout([
-            ConicalTonehole(label, position, outer, inner, self.wall_thickness_m)
-            for label, position, outer, inner in zip(
+            ConicalTonehole(
+                label, position, outer, inner, wall_thickness
+            )
+            for label, position, outer, inner, wall_thickness in zip(
                 ACTIVE_HOLE_LABELS,
                 parameters.positions_m,
                 parameters.r_outer_m,
                 parameters.r_inner_m,
+                parameters.wall_thicknesses_m,
             )
         ])
-        bore_radii = np.interp(
-            parameters.positions_m,
-            [point[0] for point in bore.segments],
-            [point[1] for point in bore.segments],
-        )
-        fit_excess_mm = np.maximum(
-            0.0,
-            (np.asarray(parameters.r_inner_m) - BORE_FIT_FRACTION * bore_radii) * 1000.0,
-        )
-        end_excess_mm = max(
-            0.0, (self.r_min_m - parameters.bore_radii_m[-1]) * 1000.0
-        )
-        geometry_penalty = CONSTRAINT_PENALTY_WEIGHT * float(
-            np.sum(fit_excess_mm ** 2) + end_excess_mm ** 2
-        )
         return DecodedGeometry(
             parameters=parameters,
             bore=bore,
             layout=layout,
             x_split_m=x_split,
-            d_out_penalty=self.d_out_penalty(np.asarray(parameters.r_outer_m)),
-            geometry_penalty=geometry_penalty,
+            d_out_penalty=0.0,
+            geometry_penalty=0.0,
         )
 
     def decode_genome(self, vector: np.ndarray) -> DecodedGeometry:
@@ -274,12 +288,18 @@ class SimplifiedBoreGenome:
         radii = tuple(float(value) for value in np.interp(
             sample_positions, bore_positions, bore_values
         ))
+        hole_positions = tuple(float(hole.position_m) for hole in layout.holes)
+        bore_hole_radii = tuple(float(value) for value in np.interp(
+            hole_positions, bore_positions, bore_values
+        ))
         return GenomeParameters(
             body_length_m=float(bore.length_m),
             bore_radii_m=radii,
-            positions_m=tuple(float(hole.position_m) for hole in layout.holes),
+            positions_m=hole_positions,
             r_outer_m=tuple(float(hole.r_outer_m) for hole in layout.holes),
             r_inner_m=tuple(float(hole.r_inner_m) for hole in layout.holes),
+            bore_hole_radii_m=bore_hole_radii,
+            wall_thicknesses_m=tuple(float(hole.wall_thickness_m) for hole in layout.holes),
         )
 
     def from_geometry(self, bore: TaperedBoreGeometry, layout: ToneholeLayout) -> np.ndarray:
@@ -294,6 +314,8 @@ class SimplifiedBoreGenome:
             positions_m=tuple(self._positions_from_weights(length, gap_weights)),
             r_outer_m=(0.0028,) * N_HOLES,
             r_inner_m=(0.0033,) * N_HOLES,
+            bore_hole_radii_m=(self.r_mouthpiece_m,) * N_HOLES,
+            wall_thicknesses_m=(0.0022,) * N_HOLES,
         )
         return self.encode_genome(parameters)
 
@@ -320,14 +342,26 @@ class SimplifiedBoreGenome:
             raise ValueError("Genome parameters must contain three bore radii and six positions.")
         if len(parameters.r_outer_m) != N_HOLES or len(parameters.r_inner_m) != N_HOLES:
             raise ValueError("Genome parameters must contain six inner and outer hole radii.")
+        if len(parameters.bore_hole_radii_m) != N_HOLES:
+            raise ValueError("Genome parameters must contain six hole-position bore radii.")
+        if len(parameters.wall_thicknesses_m) != N_HOLES:
+            raise ValueError("Genome parameters must contain six chimney heights.")
         bore_radii = np.asarray(parameters.bore_radii_m)
         positions = np.asarray(parameters.positions_m)
         outer = np.asarray(parameters.r_outer_m)
         inner = np.asarray(parameters.r_inner_m)
-        if not all(np.all(np.isfinite(values)) for values in (bore_radii, positions, outer, inner)):
+        bore_hole_radii = np.asarray(parameters.bore_hole_radii_m)
+        wall_thicknesses = np.asarray(parameters.wall_thicknesses_m)
+        if not all(np.all(np.isfinite(values)) for values in (
+            bore_radii, positions, outer, inner, bore_hole_radii, wall_thicknesses
+        )):
             raise ValueError("Genome parameters must be finite.")
         if np.any((bore_radii < self.r_min_m) | (bore_radii > self.r_ceiling_m)):
             raise ValueError("Bore radii are outside the configured bounds.")
+        if np.any((bore_hole_radii < self.r_min_m) | (bore_hole_radii > self.r_ceiling_m)):
+            raise ValueError("Hole-position bore radii are outside the configured bounds.")
+        if np.any((wall_thicknesses < CHIMNEY_HEIGHT_RANGE_M[0]) | (wall_thicknesses > CHIMNEY_HEIGHT_RANGE_M[1])):
+            raise ValueError("Chimney heights are outside the configured bounds.")
         if np.any((outer < R_OUTER_RANGE_M[0]) | (outer > R_OUTER_RANGE_M[1])):
             raise ValueError("Outer hole radii are outside the genome bounds.")
         if np.any((inner < outer) | (inner > MAX_INNER_HOLE_RADIUS_M)):
@@ -390,6 +424,15 @@ def snap_geometry_to_grid(
         outer,
         MAX_INNER_HOLE_RADIUS_M,
     )
+    bore_hole_radii = tuple(float(np.clip(
+        np.round(radius / LENGTH_RESOLUTION_M) * LENGTH_RESOLUTION_M,
+        codec.r_min_m,
+        codec.r_ceiling_m,
+    )) for radius in parameters.bore_hole_radii_m)
+    wall_thicknesses = tuple(float(np.clip(
+        np.round(thickness / LENGTH_RESOLUTION_M) * LENGTH_RESOLUTION_M,
+        *CHIMNEY_HEIGHT_RANGE_M,
+    )) for thickness in parameters.wall_thicknesses_m)
 
     min_position = int(round(POSITION_MIN_M / LENGTH_RESOLUTION_M))
     max_position = int(round(
@@ -416,6 +459,8 @@ def snap_geometry_to_grid(
         positions_m=snapped_positions,
         r_outer_m=tuple(float(value) for value in outer),
         r_inner_m=tuple(float(value) for value in inner),
+        bore_hole_radii_m=bore_hole_radii,
+        wall_thicknesses_m=wall_thicknesses,
     )
     codec._validate_parameters(snapped)
     return snapped

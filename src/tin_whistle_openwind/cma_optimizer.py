@@ -41,11 +41,17 @@ class CMAAlgorithmConfig:
     """Geometry, scoring, and BIPOP evaluation settings."""
 
     max_evaluations: int = 5000
-    population_size: int = 50
+    population_size: int | None = None
     workers: int = 4
     sigma0: float = 0.25
-    restarts: int = 9
+    restarts: int = 12
     bipop: bool = True
+    tolx: float = 1e-7
+    tolfun: float = 1e-7
+    tolfunhist: float = 1e-8
+    tolflatfitness: int = 100
+    tolstagnation: int = 150
+    openwind_points: int = 601
     random_seed: int | None = 67
     logbook_directory: Path | str | None = None
     r_mouthpiece_m: float = 0.0065
@@ -56,23 +62,38 @@ class CMAAlgorithmConfig:
     min_hole_spacing_m: float = 0.018
     min_foot_clearance_m: float = 0.030
     target_max_d_out_m: float = 0.0060
-    d_out_penalty_weight: float = 5.0
+    d_out_penalty_weight: float = 0.0
     include_second_register: bool = True
     q_reward_weight: float = 1.0
     q_reward_scale: float = 40.0
     root_relative_q: bool = True
+    lower_register_rms_limit_cents: float = 0.0
+    lower_register_worst_limit_cents: float = 0.0
+    lower_register_penalty_weight: float = 0.0
 
     def __post_init__(self) -> None:
         if not isinstance(self.max_evaluations, int) or self.max_evaluations < 1:
             raise ValueError("max_evaluations must be a positive integer.")
-        if not isinstance(self.population_size, int) or self.population_size < 2:
-            raise ValueError("population_size must be an integer of at least two.")
+        if self.population_size is not None and (
+            not isinstance(self.population_size, int) or self.population_size < 2
+        ):
+            raise ValueError("population_size must be None or an integer of at least two.")
         if not isinstance(self.workers, int) or self.workers < 1:
             raise ValueError("workers must be a positive integer.")
         if not np.isfinite(self.sigma0) or self.sigma0 <= 0:
             raise ValueError("sigma0 must be finite and positive.")
         if not isinstance(self.restarts, int) or self.restarts < 0:
             raise ValueError("restarts must be a non-negative integer.")
+        for name in ("tolx", "tolfun", "tolfunhist"):
+            value = getattr(self, name)
+            if not np.isfinite(value) or value <= 0:
+                raise ValueError(f"{name} must be finite and positive.")
+        if not isinstance(self.tolflatfitness, int) or self.tolflatfitness < 0:
+            raise ValueError("tolflatfitness must be a non-negative integer.")
+        if not isinstance(self.tolstagnation, int) or self.tolstagnation < 0:
+            raise ValueError("tolstagnation must be a non-negative integer.")
+        if not isinstance(self.openwind_points, int) or self.openwind_points < 201:
+            raise ValueError("openwind_points must be an integer of at least 201.")
         if self.bipop and self.restarts == 0:
             raise ValueError("BIPOP requires at least one restart.")
         if self.r_min_m >= self.r_ceiling_m:
@@ -83,6 +104,18 @@ class CMAAlgorithmConfig:
             raise ValueError("q_reward_scale must be finite and positive.")
         if not np.isfinite(self.d_out_penalty_weight) or self.d_out_penalty_weight < 0:
             raise ValueError("d_out_penalty_weight must be finite and non-negative.")
+        for name in (
+            "lower_register_rms_limit_cents",
+            "lower_register_worst_limit_cents",
+        ):
+            value = getattr(self, name)
+            if not np.isfinite(value) or value < 0:
+                raise ValueError(f"{name} must be finite and non-negative.")
+        if (
+            not np.isfinite(self.lower_register_penalty_weight)
+            or self.lower_register_penalty_weight < 0
+        ):
+            raise ValueError("lower_register_penalty_weight must be finite and non-negative.")
 
 
 @dataclass(frozen=True)
@@ -228,6 +261,8 @@ def _parameters_from_record(record: Mapping[str, Any]) -> GenomeParameters:
         positions_m=tuple(float(values[f"x_{i}"]) for i in range(1, 7)),
         r_outer_m=tuple(float(values[f"r_outer_{i}"]) for i in range(1, 7)),
         r_inner_m=tuple(float(values[f"r_inner_{i}"]) for i in range(1, 7)),
+        bore_hole_radii_m=tuple(float(values[f"r_bore_hole_{i}"]) for i in range(1, 7)),
+        wall_thicknesses_m=tuple(float(values[f"wall_thickness_{i}"]) for i in range(1, 7)),
     )
 
 
@@ -439,13 +474,20 @@ class BIPOPGeometryOptimizer:
                 options: dict[str, Any] = {
                     "bounds": [0.0, 1.0],
                     "maxfevals": self.config.max_evaluations,
-                    "popsize": self.config.population_size,
                     "verb_time": 0,
                     "verbose": -9,
                     "verb_disp": 0,
                     "verb_log": 1 if progress_callback is not None else 0,
                     "verb_filenameprefix": plot_prefix,
+                    "tolx": self.config.tolx,
+                    "tolfun": self.config.tolfun,
+                    "tolfunhist": self.config.tolfunhist,
+                    "tolflatfitness": self.config.tolflatfitness,
+                    "tolstagnation": self.config.tolstagnation,
+                    "tolxstagnation": False,
                 }
+                if self.config.population_size is not None:
+                    options["popsize"] = self.config.population_size
                 if self.config.random_seed is not None:
                     options["seed"] = self.config.random_seed
 
@@ -456,6 +498,8 @@ class BIPOPGeometryOptimizer:
                         self.config.sigma0,
                         options=options,
                         restarts=self.config.restarts,
+                        incpopsize=2,
+                        restart_from_best=False,
                         bipop=self.config.bipop,
                         eval_initial_x=True,
                         parallel_objective=parallel_objective,

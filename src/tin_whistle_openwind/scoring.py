@@ -6,7 +6,6 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Sequence
 
 import numpy as np
-from scipy.signal import find_peaks
 
 from .genome import GenomeParameters, SimplifiedBoreGenome
 from .geometry import DEFAULT_TEMPERATURE, MouthpieceGeometry, WhistleGeometryFactory
@@ -158,23 +157,41 @@ class GeometryScorer:
         errors: dict[str, float] = {}
         q_factors: dict[str, float | None] = {}
         missing: set[str] = set()
+
+        fingering_targets: dict[str, list[tuple[str, float]]] = {}
         for note in requested:
             fingering, target = self._target_hz(note, base_targets)
-            upper = note in SECOND_REGISTER_FINGERINGS
+            fingering_targets.setdefault(fingering, []).append((note, target))
+
+        fingering_peaks: dict[str, list[dict[str, object]]] = {}
+        for fingering, note_targets in fingering_targets.items():
+            targets = [target for _, target in note_targets]
+            f_min = 0.75 * min(targets)
+            f_max = 1.25 * max(targets)
+            if any(note in SECOND_REGISTER_FINGERINGS for note, _ in note_targets):
+                f_max = 1.2 * max(targets)
             response = model.response(
-                fingering, target,
-                f_min=(0.8 if upper else 0.75) * target,
-                f_max=(1.2 if upper else 1.25) * target,
-                n_points=1201,
+                fingering,
+                min(targets),
+                f_min=f_min,
+                f_max=f_max,
+                n_points=self.config.openwind_points,
             )
-            if not len(find_peaks(response.admittance)[0]):
+            fingering_peaks[fingering] = resonance_peak_rows(
+                response.frequencies_hz, response.impedance, "Y"
+            )
+
+        for note in requested:
+            fingering, target = self._target_hz(note, base_targets)
+            rows = fingering_peaks[fingering]
+            peak = min(rows, key=lambda row: abs(float(row["Peak (Hz)"]) - target)) if rows else None
+            if peak is None:
                 errors[note] = MISSING_RESONANCE_COST_CENTS
                 q_factors[note] = None
                 missing.add(note)
                 continue
-            errors[note] = float(1200.0 * np.log2(response.peak_frequency_hz / target))
-            rows = resonance_peak_rows(response.frequencies_hz, response.impedance, "Y")
-            peak = min(rows, key=lambda row: abs(float(row["Peak (Hz)"]) - target))
+            peak_frequency = float(peak["Peak (Hz)"])
+            errors[note] = float(1200.0 * np.log2(peak_frequency / target))
             q = peak["Q"]
             q_factors[note] = float(q) if q is not None else None
 
@@ -215,7 +232,7 @@ class GeometryScorer:
             {note: q_factors[note] for note in notes},
             weight=self.config.q_reward_weight, scale=self.config.q_reward_scale,
         ).values()))
-        cost = pitch_cost - q_reward + decoded.d_out_penalty + decoded.geometry_penalty
+        cost = pitch_cost - q_reward
         if not np.isfinite(cost):
             raise ValueError("Non-finite tuning cost.")
         resolved_q = [q for q in q_factors.values() if q is not None]

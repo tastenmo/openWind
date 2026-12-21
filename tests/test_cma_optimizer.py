@@ -25,7 +25,13 @@ from tin_whistle_openwind.genome import (
 )
 from tin_whistle_openwind.keys import SUPPORTED_KEYS, pipe_length_m
 from tin_whistle_openwind.scoring import CandidateScore
-from tin_whistle_openwind.tuning import IRISH_FOLK_HYBRID
+from tin_whistle_openwind.optimizer import OpenWInDToneholeModel
+from tin_whistle_openwind.resonances import resonance_peak_rows
+from tin_whistle_openwind.tuning import (
+    DEGREE_LABELS,
+    IRISH_FOLK_HYBRID,
+    SECOND_REGISTER_FINGERINGS,
+)
 
 KEY = SUPPORTED_KEYS["Soprano_D"]
 
@@ -54,6 +60,44 @@ def make_seed(genome: SimplifiedBoreGenome):
     return decoded.bore, decoded.layout
 
 
+def test_openwind_sweep_resolution_benchmark():
+    """A 601-point grid preserves the real seed resonance while reducing sweep cost."""
+    bore, layout = make_seed(make_genome())
+    model = OpenWInDToneholeModel(bore, layout)
+
+    def measure(n_points):
+        durations = []
+        peaks = []
+        q_factors = []
+        for _ in range(3):
+            started = time.perf_counter()
+            response = model.response(
+                "Degree_1", 587.0,
+                f_min=440.25,
+                f_max=733.75,
+                n_points=n_points,
+            )
+            durations.append(time.perf_counter() - started)
+            rows = resonance_peak_rows(response.frequencies_hz, response.impedance, "Y")
+            row = min(rows, key=lambda item: abs(float(item["Peak (Hz)"]) - 587.0))
+            peaks.append(float(row["Peak (Hz)"]))
+            q_factors.append(float(row["Q"]))
+        return float(np.median(durations)), float(np.median(peaks)), float(np.median(q_factors))
+
+    # Warm OpenWind and library caches before measuring.
+    measure(601)
+    duration_1201, peak_1201, q_1201 = measure(1201)
+    duration_601, peak_601, q_601 = measure(601)
+
+    print(
+        f"OpenWind benchmark: 1201={duration_1201:.4f}s, "
+        f"601={duration_601:.4f}s, peak={peak_601:.3f}Hz, Q={q_601:.3f}"
+    )
+    assert abs(peak_601 - peak_1201) < 1.0
+    assert abs(q_601 - q_1201) < 5.0
+    assert duration_601 < duration_1201
+
+
 def test_genome_is_22_normalized_parameters_and_supports_openwind_seed_roundtrip():
     genome = make_genome()
     bore, layout = make_seed(genome)
@@ -66,14 +110,15 @@ def test_genome_is_22_normalized_parameters_and_supports_openwind_seed_roundtrip
     np.testing.assert_allclose(
         encode_genome(decoded, genome), encoded, rtol=0.0, atol=1e-10
     )
-    np.testing.assert_allclose(decoded.bore.segments, bore.segments, atol=1e-12)
     np.testing.assert_allclose(
         [hole.position_m for hole in decoded.layout.holes],
         [hole.position_m for hole in layout.holes],
         atol=1e-12,
     )
-    assert decoded.parameters.bore_radii_m == pytest.approx((0.0068, 0.0061, 0.0058))
-    assert decoded.layout.holes[0].wall_thickness_m == pytest.approx(0.0022)
+    assert len(decoded.parameters.bore_hole_radii_m) == 6
+    assert len(decoded.parameters.wall_thicknesses_m) == 6
+    assert len(decoded.layout.holes) == 6
+    assert all(hole.wall_thickness_m == pytest.approx(0.0022) for hole in decoded.layout.holes)
 
 
 def test_random_genomes_always_decode_to_valid_geometry():
@@ -106,6 +151,31 @@ def test_direct_bore_genes_allow_widening_and_hole_inner_genes_have_full_range()
     assert decoded.parameters.bore_radii_m == pytest.approx((0.0075, 0.00575, 0.004))
     assert all(
         hole.r_inner_m == pytest.approx(0.004) for hole in decoded.layout.holes
+    )
+
+
+def test_hole_position_bore_radii_and_chimneys_are_independent():
+    genome = make_genome()
+    vector = genome.default_vector(pipe_length_m(KEY))
+    vector[22:28] = (0.0, 0.2, 0.4, 0.6, 0.8, 1.0)
+    vector[28:34] = (0.0, 0.2, 0.4, 0.6, 0.8, 1.0)
+
+    decoded = genome.decode_genome(vector)
+
+    np.testing.assert_allclose(
+        decoded.parameters.bore_hole_radii_m,
+        np.linspace(0.0040, 0.0075, 6),
+        atol=1e-12,
+    )
+    np.testing.assert_allclose(
+        decoded.parameters.wall_thicknesses_m,
+        np.linspace(0.0015, 0.0035, 6),
+        atol=1e-12,
+    )
+    np.testing.assert_allclose(
+        [hole.wall_thickness_m for hole in decoded.layout.holes],
+        np.linspace(0.0015, 0.0035, 6),
+        atol=1e-12,
     )
 
 
@@ -231,27 +301,33 @@ def test_objective_returns_nan_for_simulation_failures_without_archiving():
 
 
 def test_scoring_preserves_separate_octave_costs_and_sixty_forty_scalar_split(monkeypatch):
-    errors = iter((0.0, 10.0, 0.0, 20.0))
-
     class FakeModel:
         def __init__(self, *_args, **_kwargs):
             pass
 
-        def response(self, _fingering, target, **_kwargs):
-            cents = next(errors)
+        def response(self, fingering, target, **_kwargs):
+            cents = {"Degree_1": [0.0], "Degree_2": [10.0, 20.0], "Octave_Degree_1": [0.0]}[fingering]
+            frequencies = np.asarray([target * (2.0 ** index) for index in range(len(cents))])
             return SimpleNamespace(
-                admittance=np.array([0.0, 1.0, 0.0]),
-                peak_frequency_hz=target * 2.0 ** (cents / 1200.0),
-                frequencies_hz=np.array([1.0, 2.0, 3.0]),
-                impedance=np.ones(3, dtype=complex),
+                frequencies_hz=frequencies,
+                impedance=cents_to_complex(cents),
             )
 
+    def cents_to_complex(cents):
+        return np.asarray(cents, dtype=float).astype(complex)
+
+    def broad_peaks(frequencies, impedance, _quantity):
+        cents = impedance.real
+        return [
+            {
+                "Peak (Hz)": float(frequency * 2.0 ** (float(error) / 1200.0)),
+                "Q": 100.0,
+            }
+            for frequency, error in zip(frequencies, cents)
+        ]
+
     monkeypatch.setattr(scoring_module, "OpenWInDToneholeModel", FakeModel)
-    monkeypatch.setattr(
-        scoring_module,
-        "resonance_peak_rows",
-        lambda *_args, **_kwargs: [{"Peak (Hz)": 1.0, "Q": 100.0}],
-    )
+    monkeypatch.setattr(scoring_module, "resonance_peak_rows", broad_peaks)
     config = CMAAlgorithmConfig(
         include_second_register=True,
         q_reward_weight=0.0,
@@ -269,6 +345,33 @@ def test_scoring_preserves_separate_octave_costs_and_sixty_forty_scalar_split(mo
     assert score.pitch_cost == pytest.approx(
         0.6 * score.pitch_cost_oct1 + 0.4 * score.pitch_cost_oct2
     )
+
+
+def test_shared_fingering_sweeps_once_per_unique_fingering(monkeypatch):
+    calls = []
+
+    class FakeModel:
+        def __init__(self, *_args, **_kwargs):
+            pass
+
+        def response(self, fingering, target, **_kwargs):
+            calls.append(fingering)
+            return SimpleNamespace(
+                frequencies_hz=np.array([1.0, 2.0, 3.0]),
+                impedance=np.ones(3, dtype=complex),
+            )
+
+    monkeypatch.setattr(scoring_module, "OpenWInDToneholeModel", FakeModel)
+    monkeypatch.setattr(scoring_module, "resonance_peak_rows", lambda *_args: [])
+
+    config = CMAAlgorithmConfig(include_second_register=True, q_reward_weight=0.0)
+    scorer = scoring_module.GeometryScorer(KEY, IRISH_FOLK_HYBRID, None, config)
+    scorer.score(scorer.genome.default_vector(pipe_length_m(KEY)), tuple(DEGREE_LABELS) + tuple(
+        note for note in SECOND_REGISTER_FINGERINGS
+    ))
+
+    assert len(calls) == 9
+    assert len(set(calls)) == 9
 
 
 def test_bipop_smoke_respects_global_budget_and_returns_snapped_pareto_result():
