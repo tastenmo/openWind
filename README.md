@@ -6,39 +6,32 @@ The baseline model uses OpenWind's supported `InstrumentGeometry` and frequency-
 
 ## CMA-ES refinement
 
-CMA-ES optimizes one canonical 22-parameter genome, normalized to [0, 1]:
-`L_body`, three bore decrements `delta_r` (>= 0, so the bore never widens),
-six hole positions, six outer hole radii `r_outer`, and six `delta_r_hole`
-(`r_inner = r_outer + delta_r_hole`). The mouthpiece, `r_mouthpiece` (6.5 mm),
-`r_min` (4 mm), end taper (20 mm) and hole wall thickness (2.7 mm) are fixed.
-The bore has three segments joined at `x_split`, the midpoint of L3 and R1.
-Holes are angle-free `ConicalTonehole`s. Outer diameters above
-`target_max_d_out_m` (6 mm) incur a soft quadratic penalty, reported separately
-from the pitch cost and Q reward. Hole spacing and foot clearance are repaired
-on the grid before scoring.
+Use `notebooks/optimization_case_setup.ipynb` to configure the search, generate
+the Stage 2 seed and save a new case. Run it outside Jupyter:
 
-```python
-from tin_whistle_openwind import CMAAlgorithmConfig, WhistleDesignPipeline
-
-pipeline = WhistleDesignPipeline("Soprano_D", mouthpiece_name="MouthpieceDN16V4")
-bore = pipeline.run_stage_1_length_endhole_optimization(starting_bore_radius_m=0.0065)
-holes = pipeline.run_stage_2_tonehole_optimization(bore)
-result = pipeline.run_cma_refinement(
-    pipeline.tonehole_result.bore, holes,
-    CMAAlgorithmConfig(random_seed=42, max_evaluations=3000, logbook_directory="data/cma-logbook"),
-)
-design = pipeline.finalize(result.bore, result.layout)
+```bash
+poetry install
+poetry run whistle-opt run data/cases/soprano_d_001
+# After an interruption:
+poetry run whistle-opt run data/cases/soprano_d_001 --resume
 ```
 
-The evaluation limit counts unique candidates including the seed. Set
-`workers=1` for serial evaluation. `local_refinement_passes` (default 0) probes
-one-grid-step neighbours after each generation; a final polish pass always runs.
-`result.stop_reason`, `result.evaluations` and `result.generations` describe the
-run. Pass `resume=True` to `run_cma_refinement` to continue the in-memory CMA
-session (seed, notes and config must be unchanged); `resume_sigma` overrides sigma
-on resume and `diagnostics_callback` receives `CMAGenerationProgress`.
-Logbooks (schema 5) are JSON files with `x_split_m`, bore nodes and hole
-`(x, r_outer, r_inner, wall_thickness)` rows.
+Alternatively use `python -m tin_whistle_openwind.cli run CASE_DIR` in the
+project environment. Inspect completed or interrupted cases with
+`notebooks/optimization_case_inspect.ipynb`.
+
+Each case contains `case.json` and `seed.json` (input geometry in metres),
+`generations.jsonl` (one summary and best-so-far per generation), `status.json`,
+and `checkpoint.pkl`. On completion `result.json` contains the continuous best
+and its snapped, re-simulated design. No Pareto archive is produced by this
+workflow. The older `genetic_geometry_optimization.ipynb` uses the legacy API.
+
+The evaluation budget includes the seed and attempted candidates; a partial
+generation may leave part of the budget unused. Resume continues from the last
+completed generation, repeating any interrupted work. Inputs, source and
+runtime versions must remain unchanged. A completed case cannot be overwritten.
+Only resume checkpoints from trusted sources: Python pickle can execute code.
+Q values may be null when the acoustic sweep does not resolve a peak bandwidth.
 
 ## Setup
 

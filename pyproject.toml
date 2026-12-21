@@ -6,6 +6,9 @@ authors = ["Tin Whistle Research"]
 readme = "README.md"
 packages = [{ include = "tin_whistle_openwind", from = "src" }]
 
+[tool.poetry.scripts]
+whistle-opt = "tin_whistle_openwind.cli:main"
+
 [tool.poetry.dependencies]
 python = ">=3.10,<3.15"
 openwind = "^0.12.4"
