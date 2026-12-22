@@ -268,7 +268,7 @@ class SimplifiedBoreGenome:
             bore=bore,
             layout=layout,
             x_split_m=x_split,
-            d_out_penalty=0.0,
+            d_out_penalty=self.d_out_penalty(parameters.r_outer_m),
             geometry_penalty=0.0,
         )
 

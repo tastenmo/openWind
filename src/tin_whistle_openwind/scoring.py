@@ -232,7 +232,7 @@ class GeometryScorer:
             {note: q_factors[note] for note in notes},
             weight=self.config.q_reward_weight, scale=self.config.q_reward_scale,
         ).values()))
-        cost = pitch_cost - q_reward
+        cost = pitch_cost + decoded.d_out_penalty - q_reward
         if not np.isfinite(cost):
             raise ValueError("Non-finite tuning cost.")
         resolved_q = [q for q in q_factors.values() if q is not None]

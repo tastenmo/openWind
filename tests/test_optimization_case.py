@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -128,3 +129,45 @@ def test_resume_rejects_changed_inputs(tmp_path, monkeypatch):
         handle.write(" ")
     with pytest.raises(ValueError, match="differ"):
         case_runner.run_case(path, resume=True)
+
+
+def test_scorer_resolves_and_rewards_half_power_q_and_applies_outer_diameter_penalty(monkeypatch):
+    config = CMAAlgorithmConfig(
+        d_out_penalty_weight=5.0,
+        target_max_d_out_m=0.006,
+        q_reward_weight=5.0,
+        q_reward_scale=45.0,
+        openwind_points=1201,
+    )
+    key_config = SUPPORTED_KEYS["Soprano_D"]
+    scorer = GeometryScorer(key_config, IRISH_FOLK_HYBRID, None, config)
+
+    class SyntheticModel:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def response(self, fingering, target_hz, **kwargs):
+            frequencies = np.linspace(target_hz * 0.75, target_hz * 1.25, config.openwind_points)
+            admittance = 100.0 / (1.0 + ((frequencies - target_hz) / 10.0) ** 2)
+            return SimpleNamespace(
+                frequencies_hz=frequencies,
+                impedance=1.0 / admittance,
+            )
+
+    monkeypatch.setattr("tin_whistle_openwind.scoring.OpenWInDToneholeModel", SyntheticModel)
+    vector = scorer.genome.default_vector(pipe_length_m(key_config))
+    vector[10:16] = 1.0
+    score = scorer.score(vector, ("Degree_1",))
+
+    expected_penalty = 5.0 * 6 * (8.0 - 6.0) ** 2
+    expected_q = key_config.root_freq_12tet_hz / (
+        20.0 * np.sqrt(np.sqrt(2.0) - 1.0)
+    )
+    assert score.d_out_penalty == pytest.approx(expected_penalty)
+    assert score.q_factors["Degree_1"] == pytest.approx(expected_q, rel=0.01)
+    assert score.q_reward == pytest.approx(
+        5.0 / (1.0 + 45.0 / score.q_factors["Degree_1"])
+    )
+    assert score.cost == pytest.approx(
+        score.pitch_cost + score.d_out_penalty - score.q_reward
+    )
